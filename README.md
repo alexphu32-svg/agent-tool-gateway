@@ -88,10 +88,6 @@ See [API.md](docs/API.md#tool-contract) for the tool contract and test controls.
 - Postgres advisory locks release execution slots on session loss. The gateway rejects excess attempts immediately with `503 tool_busy` and admits one shared breaker probe after cooldown.
 - Audit events store input shape and filter decisions. Terminal results and their audit records commit together. The URL guard checks supplied URL values and DNS answers, and tools that fetch URLs remain responsible for their connection and redirect checks.
 
-## What I cut and why
-
-- **Feature 13, sustained performance.** I prioritized feature verification and measured the audit verifier separately. The sustained gateway benchmark is deferred.
-
 ## Performance status
 
 The functional suite checks a 50-request burst against the rolling quota and a 20-request burst against a five-slot cap. JSON logs expose gateway request duration and upstream attempt duration for diagnosis. These checks exercise admission and timing instrumentation.
@@ -106,11 +102,38 @@ For Feature 12, I timed the `GET /audit/verify` response from inside the gateway
 | Initial scan of 1,000,000 events | 48,960.59 ms |
 | Ten repeats at 1,000,000 events with no new events | 39.21 ms median, 37.51–42.59 ms range |
 
-The Feature 13 benchmark remains unmeasured. Its targets are 200 calls per second for five minutes and less than 50 ms of gateway-added p95 latency, with zero errors and flat memory use. The functional suite's elapsed time represents a mix of test setup, intentional failures, delays, and restarts. Sustained throughput, gateway-added latency percentiles, and memory trends require a separate load run.
+### Feature 13 sustained load
+
+**Status — measured, target unmet.**
+
+The Go load driver ran in a separate container on an isolated Compose network with a fresh Postgres volume. It sent 60,000 calls at 200 per second for five minutes, rotated through 2,400 individually authorized agents, and used a unique idempotency key for every call. The fast stub had no injected delay and stored simulated actions in Postgres. The benchmark kept schema validation, all five filter groups, credential lookup, authorization, quotas, idempotency, concurrency limits, the circuit breaker, retries, and terminal audit writes active. It used a synchronous read tool, so calls took the normal path through the approval policy without waiting for a human decision. Docker Desktop reported 28 CPUs and 31.17 GiB of memory.
+
+Gateway-added latency is calculated per request by joining the gateway and stub HTTP logs on request ID and subtracting the stub's measured handler time from the gateway's measured handler time. The difference includes transport between the gateway and stub. Memory is container usage reported by Docker, sampled about every 15 seconds.
+
+| Feature 13 metric | Observed |
+| --- | --- |
+| Offered traffic | 60,000 requests written to sockets over 300 seconds, 12,000 per minute |
+| Achieved successful throughput | 0 calls/sec during the window and after the drain |
+| Caller errors | 60,000 timeouts at the 15-second client deadline, zero HTTP responses received |
+| Gateway-added p95 under load | Unavailable because no call succeeded |
+| Gateway-added p95 in sequential preflight | 130.599 ms across 20 successful calls. The measured stub p95 was 36.177 ms. |
+
+| Time relative to load start | Gateway MiB | Postgres MiB | Stub MiB |
+| --- | ---: | ---: | ---: |
+| Before load | 53.75 | 36.78 | 46.25 |
+| 7 s | 146.40 | 111.10 | 45.90 |
+| 64 s | 578.90 | 169.80 | 44.92 |
+| 121 s | 1,047.55 | 228.10 | 57.04 |
+| 178 s | 1,624.06 | 231.20 | 47.19 |
+| 235 s | 2,260.99 | 234.60 | 46.31 |
+| 306 s, during drain | 2,929.66 | 238.20 | 47.11 |
+| 321 s, after drain | 2,944.00 | 234.10 | 46.77 |
+
+The first visible bottleneck was a gateway request backlog. Client deadlines began expiring at 15 seconds, and the first gateway HTTP completion appeared about 21 seconds after load started. About 3,000 requests were outstanding by 30 seconds. Postgres first logged a connection-limit rejection at 108.5 seconds and logged 24,945 such rejections through the capture. Gateway memory kept rising, reaching 2,825.22 MiB within the five-minute window. The stack missed the throughput, latency, zero-error, and flat-memory targets.
 
 ## What I'd do before production
 
 - Replace the demo identity header with verified caller identity and enforce authorization for approval and tool-registration APIs. Restrict or remove the stub test controls from deployed images.
 - Manage the credential encryption key in a production secret manager and plan key rotation. Restrict outbound network access and enforce destination pinning and redirect revalidation in tools that fetch URLs.
 - Anchor audit checkpoints outside the writable database, restrict audit-list access, set a retention policy, and exercise database backups and restore procedures.
-- Benchmark against a fast upstream with all controls enabled. Measure throughput, gateway-added p95 latency, errors, and memory. Profile Postgres connections and audit-head lock contention under load.
+- Profile the gateway request backlog and Postgres connection usage, then repeat the sustained benchmark with all controls enabled.

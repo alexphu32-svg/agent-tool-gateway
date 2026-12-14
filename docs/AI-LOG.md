@@ -446,6 +446,38 @@ The focused credential test passed, followed by all 52 tests in the full Compose
 
 ---
 
+## Entry 36
+
+**What I asked for**
+
+Run Feature 13 at 200 calls per second for five minutes in isolated Compose, using 2,400 authorized agents, unique idempotency keys, and a fast stub with the checks enabled. Record achieved throughput, errors, p95 gateway-added latency excluding measured tool time, and memory over time.
+
+**Method**
+
+I stopped the initial Python/HTTPX run after its load driver fell behind the schedule. I switched to a Go driver that records both scheduling and successful writes to the socket, then started again with a fresh isolated Compose project and Postgres volume.
+
+**What we measured**
+
+The Go driver wrote exactly 12,000 requests per minute for five minutes. All 60,000 calls used unique keys across 2,400 authorized agents. All 60,000 timed out at the 15-second client deadline, so achieved successful throughput was 0 calls/sec. The gateway logs contained 2,180 HTTP 500 and 978 HTTP 503 records from the run capture, but callers received no HTTP responses. No successful under-load requests were available for the gateway-added p95. The 20 sequential preflight calls all succeeded and had a 130.599 ms gateway-added p95, calculated by subtracting the stub handler time from each matched gateway request before taking the percentile.
+
+Across 24 Docker memory samples, the gateway increased from 53.75 MiB before load to a peak of 2,825.22 MiB during the five-minute window and 2,944.00 MiB at the last sample after drain. The gateway had about 3,000 requests outstanding by 30 seconds. PostgreSQL first rejected connections at 108.5 seconds and logged 24,945 connection-limit rejections in the capture. The README includes the time series for the gateway, Postgres, and stub.
+
+I removed both isolated benchmark projects and their Postgres volumes after capturing the measurements.
+
+---
+
+## Entry 37
+
+**What I asked for**
+
+Commit the Feature 13 benchmark results and methodology and mark the target as measured but unmet.
+
+**What we checked**
+
+The README records the isolated Compose setup, the five-minute offered load, the client errors, the latency measurement method, and memory over time. The workload sent 60,000 requests at 200 per second, and all 60,000 timed out. Successful throughput was 0 calls per second, so a successful under-load p95 was unavailable. The commit includes Balaji's approval of the workload with 2,400 seeded agents and the normal quota enabled.
+
+---
+
 ## Decisions I made myself
 
 - I chose one stable operation ID per accepted call and reuse it across retries and restarts. Each stub commits the simulated action and its result in one transaction. A repeat request with the same operation ID returns the stored result without repeating the action. If a tool lacks that guarantee and an interruption leaves the outcome ambiguous, the call ends in `failed` with `outcome_unknown`. The gateway never automatically replays that call.
@@ -454,3 +486,4 @@ The focused credential test passed, followed by all 52 tests in the full Compose
 - I chose to use the existing `X-Agent-ID` header with the separately seeded `credential-admin-demo` identity for tool credential rotation.
 - I chose to inspect URL-valued strings throughout nested JSON, including arrays. Free-text URL coverage remains unconfirmed.
 - For Feature 12, I chose a verified sequence-and-hash checkpoint that Postgres invalidates on audit-row updates, deletes, and truncation. The verifier checks new rows against the stored append head and publishes the checkpoint only while its revision is current. Pagination pins the filters and sequence ceiling so concurrent appends stay outside pages already in progress.
+- For Feature 13, I chose to run the workload with 2,400 seeded, authorized agents and the normal quota of 10 calls per agent per tool per rolling minute enabled. Balaji approved the workload.
