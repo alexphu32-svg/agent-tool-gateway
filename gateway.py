@@ -2,7 +2,7 @@ import json
 from asyncio import CancelledError, create_task, sleep, timeout
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, replace
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from logging import getLogger
 from math import ceil
 from time import monotonic
@@ -11,7 +11,7 @@ from uuid import uuid4
 
 import httpx
 import psycopg
-from fastapi import FastAPI, Header, Request
+from fastapi import FastAPI, Header, Query, Request
 from fastapi.responses import JSONResponse, Response
 from jsonschema import Draft202012Validator, SchemaError, ValidationError
 from psycopg.types.json import Jsonb
@@ -191,6 +191,35 @@ def verify_audit():
         return audit.verify_chain()
     except psycopg.Error:
         return error_response(503, "service_unavailable", "The audit chain is unavailable.")
+
+
+@app.get("/audit")
+def list_audit_events(
+    agent_id: str | None = None,
+    tool_name: str | None = None,
+    from_time: datetime | None = None,
+    to_time: datetime | None = None,
+    limit: int = Query(default=50, ge=1, le=200),
+    cursor: str | None = Query(default=None, max_length=8192),
+):
+    try:
+        filters = {key: value for key, value in (("agent_id", agent_id), ("tool_name", tool_name)) if value is not None}
+        if any("\x00" in value for value in filters.values()):
+            raise ValueError("Audit filters must contain valid text.")
+        for key, value in (("from_time", from_time), ("to_time", to_time)):
+            if value is not None:
+                if value.utcoffset() is None:
+                    raise ValueError("Audit time filters require a timezone offset.")
+                filters[key] = value.astimezone(UTC).isoformat()
+        if "from_time" in filters and "to_time" in filters and filters["from_time"] >= filters["to_time"]:
+            raise ValueError("from_time must be earlier than to_time.")
+        return audit.read_page(limit, filters, cursor)
+    except ValueError as error:
+        return error_response(422, "invalid_audit_query", str(error))
+    except audit.PageChanged:
+        return error_response(409, "audit_snapshot_changed", "Audit history changed. Restart without a cursor.")
+    except psycopg.Error:
+        return error_response(503, "service_unavailable", "The audit log is unavailable.")
 
 
 @app.get("/tools")

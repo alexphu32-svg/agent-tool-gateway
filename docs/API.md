@@ -1,6 +1,6 @@
 # API specification
 
-The gateway supports `GET /health`, `POST /tools`, `GET /tools`, `POST /tools/{name}/calls`, `POST /approvals/{operation_id}`, and `GET /audit/verify`. On startup, it seeds `demo`, `slow`, `flaky`, `personal-data`, `hostile`, and `destructive`, grants `agent-demo` permission to call the seeded stubs, seeds `approver-demo` as an approver, and recovers interrupted calls. Calls require both headers and pass schema and policy checks. Postgres stores the agent-scoped key, dispatch intent, and terminal response. The gateway retries transient failures for the configured replay-safe stub and can recover its committed result at startup or at the attempt limit.
+The gateway supports `GET /health`, `POST /tools`, `GET /tools`, `POST /tools/{name}/calls`, `POST /approvals/{operation_id}`, `GET /audit`, and `GET /audit/verify`. On startup, it seeds `demo`, `slow`, `flaky`, `personal-data`, `hostile`, and `destructive`, grants `agent-demo` permission to call the seeded stubs, seeds `approver-demo` as an approver, and recovers interrupted calls. Calls require both headers and pass schema and policy checks. Postgres stores the agent-scoped key, dispatch intent, and terminal response. The gateway retries transient failures for the configured replay-safe stub and can recover its committed result at startup or at the attempt limit.
 
 ## Gateway API
 
@@ -155,13 +155,26 @@ GET /audit/verify HTTP/1.1
 Host: localhost:8000
 ```
 
-A completed check returns `200` with `{"status":"ok"}` or the first broken record or gap, for example `{"status":"broken","sequence":12,"reason":"hash_mismatch"}` or `{"status":"broken","sequence":12,"reason":"missing_record"}`. Verification reads a consistent snapshot and detects edits and interior deletions. Detection of a deleted suffix is part of feature 12. A verifier that cannot run returns `503 service_unavailable`.
+A completed check returns `200` with `{"status":"ok"}` or the first broken record or gap, for example `{"status":"broken","sequence":12,"reason":"hash_mismatch"}` or `{"status":"broken","sequence":12,"reason":"missing_record"}`. Verification uses a consistent Postgres snapshot. It validates new rows from the last verified checkpoint and compares the resulting sequence and hash with the stored append head in that snapshot. A suffix deletion produces a gap against that head. Audit-row updates, deletions, and truncation invalidate the checkpoint in the mutation transaction. After invalidation, verification starts from genesis. A verifier that cannot run returns `503 service_unavailable`.
 
 A Postgres row lock on the chain head serializes appends. Each record hashes its sequence, predecessor hash, and canonical JSON event with SHA-256. The event and updated head commit together.
 
 - The gateway commits one `operation_terminal` event with each operation's terminal result, including results recovered at startup. The event includes the operation ID, agent and tool identifiers, input summary, HTTP status, outcome, admission and event timestamps, and the durable attempt count. Read-only lookups consume zero attempts. Completed operations from before audit was enabled have no backfilled terminal events.
 - Each denied call writes a `request_denied` event with its request ID, reason, and original operation ID when applicable. Each matching replay writes a `request_replayed` event with its request ID and the original operation ID, including while it waits for the result. These request events leave the terminal event count unchanged.
 - The input summary records the top-level shape and, for objects or arrays, the field or item count. Requests rejected before parsing have a `null` summary. The audit log omits input field names and values, result bodies, idempotency keys, and free-form error text. A filter block or change adds a `filters` array with its `name`, `action` (`blocked` or `changed`), and machine-readable `reason` to the denial or terminal audit event.
+
+### List audit events
+
+```http
+GET /audit?agent_id=agent-demo&tool_name=demo&from_time=2026-12-14T00:00:00Z&limit=20 HTTP/1.1
+Host: localhost:8000
+```
+
+Filters are optional and combine with AND. `agent_id` and `tool_name` match the stored event identifiers exactly. `from_time` is inclusive and `to_time` is exclusive. Both accept ISO 8601 timestamps with a timezone. `limit` defaults to 50 and accepts 1–200.
+
+The response is `200` with `events` ordered by sequence. Each row contains `sequence`, `previous_hash`, `event_hash`, and the sanitized `event` object. `snapshot_sequence` is the append head captured for the first page. To continue, pass the opaque `next_cursor` from that response as a query parameter. The cursor retains the filters and original sequence ceiling while new events are appended. The last page returns `next_cursor: null`. Start a new listing to include later events.
+
+If audit history is updated, deleted, or truncated during pagination, the next page returns `409 audit_snapshot_changed`. Start again without a cursor. Invalid cursors, conflicting filters, and changes to a cursor's filters return `422 invalid_audit_query`. Malformed query parameters also return `422`. If the log is unavailable, the gateway returns `503 service_unavailable`.
 
 ## Tool contract
 
@@ -232,3 +245,4 @@ Gateway and stub requests emit JSON `http_request` records with a request ID, ro
 - 2026-12-14 — Added configurable input and output filters, fail-closed outcomes, and audit metadata for blocks and masking.
 - 2026-12-14 — Added durable approval for destructive calls using a separately seeded approver, with audited decisions and expiry.
 - 2026-12-14 — Seeded five named demo stubs in the shared service and added correlated JSON request and per-tool attempt logs.
+- 2026-12-14 — Added checkpointed audit verification, suffix deletion detection, and filtered snapshot pagination.

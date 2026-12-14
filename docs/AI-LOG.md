@@ -362,9 +362,36 @@ Verified all 38 test links in the design map against their source definitions. A
 
 ---
 
+## Entry 30
+
+**What I asked for**
+
+Implement Feature 12 with a verified audit checkpoint, invalidate it on audit history mutations, add stable filtered pagination, and test tampering and concurrent appends. Measure cold and repeat verification and update the docs.
+
+**What we checked**
+
+All 47 tests passed in an isolated Compose project with its own Postgres volume. Tests detected newest-row deletion and historical edits after checkpointing, confirmed transactional invalidation on truncate, and showed concurrent appends neither move a page's boundary nor cause a verifier to reread the checked prefix. A historical edit during a scan prevented that scan from publishing a stale checkpoint.
+
+On 100,000 synthetic events, `GET /audit/verify` took 4,942.00 ms with an empty checkpoint. Ten repeats observed a 38.41 ms median and a 37.08–43.27 ms range. Verification after 100 additional appends took 72.88 ms. These are local HTTP timings for the audit verifier. The isolated benchmark volume was removed after the run.
+
+---
+
+## Entry 31
+
+**What I asked for**
+
+Log and commit Feature 12 with its tests, docs, and benchmark notes. If time permits, repeat the benchmark at one million events in an isolated Compose project.
+
+**What we checked**
+
+The Feature 12 slice includes checkpoint invalidation, verification, filtered pagination, and its five tests from the passing 47-test Compose suite. The million-event rerun used a new Postgres volume and started with an empty checkpoint. Cold verification took 48,960.59 ms. Ten repeats took a median of 39.21 ms, with a range of 37.51–42.59 ms. The verified checkpoint ended at sequence 1,000,000 and matched the stored head hash. The isolated Compose project and its volume were removed after the benchmark.
+
+---
+
 ## Decisions I made myself
 
 - I chose one stable operation ID per accepted call and reuse it across retries and restarts. Each stub commits the simulated action and its result in one transaction. A repeat request with the same operation ID returns the stored result without repeating the action. If a tool lacks that guarantee and an interruption leaves the outcome ambiguous, the call ends in `failed` with `outcome_unknown`. The gateway never automatically replays that call.
 - I chose one terminal audit outcome per accepted operation, with separate denial and replay events for individual requests.
 - I chose to seed a separate approver identity and use the existing `X-Agent-ID` header for approval requests. Balaji confirmed this setup.
 - I chose to inspect URL-valued strings throughout nested JSON, including arrays. Free-text URL coverage remains unconfirmed.
+- For Feature 12, I chose a verified sequence-and-hash checkpoint that Postgres invalidates on audit-row updates, deletes, and truncation. The verifier checks new rows against the stored append head and publishes the checkpoint only while its revision is current. Pagination pins the filters and sequence ceiling so concurrent appends stay outside pages already in progress.

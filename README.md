@@ -1,6 +1,6 @@
 # Agent Tool Gateway
 
-A FastAPI gateway backed by Postgres, with five named demo tools served by one shared HTTP stub. The demo covers the registry, policy, idempotency, retries, crash recovery, auditing, concurrency, filters, and human approval for destructive calls. The [design note](docs/DESIGN.md#what-ive-proven) maps these behaviors to passing tests.
+A FastAPI gateway backed by Postgres, with five named demo tools served by one shared HTTP stub. The demo covers the registry, policy, idempotency, retries, crash recovery, checkpointed auditing, concurrency, filters, and human approval for destructive calls. The [design note](docs/DESIGN.md#what-ive-proven) maps these behaviors to passing tests.
 
 | File | Contents |
 | --- | --- |
@@ -91,12 +91,21 @@ See [API.md](docs/API.md#tool-contract) for the tool contract and test controls.
 
 - **Feature 9, asynchronous calls and webhooks.** The demo uses synchronous execution and durable approval state. It leaves a general background queue and signed, retried webhook delivery for later.
 - **Feature 11, tool credentials.** The demo tools use fake data and require no secrets. Encrypted storage, credential injection, and rotation were deferred.
-- **Feature 12, audit at scale.** The verifier walks the audit chain to detect SQL edits and interior gaps. Pagination, suffix deletion detection, and checkpointed verification were deferred.
-- **Feature 13, sustained performance.** I prioritized correctness and failure-path verification for Features 1–8 and 10 over building and running a separate benchmark.
+- **Feature 13, sustained performance.** I prioritized feature verification and measured the audit verifier separately. The sustained gateway benchmark is deferred.
 
 ## Performance status
 
 The functional suite checks a 50-request burst against the rolling quota and a 20-request burst against a five-slot cap. JSON logs expose gateway request duration and upstream attempt duration for diagnosis. These checks exercise admission and timing instrumentation.
+
+For Feature 12, I timed the `GET /audit/verify` response from inside the gateway container against 100,000 and 1,000,000 synthetic events in separate isolated local Compose databases. Each run started with an empty verified checkpoint. Each measurement includes the HTTP request and any checkpoint write. “Cold” refers to the checkpoint state.
+
+| Verification | Observed latency |
+| --- | --- |
+| Initial scan of 100,000 events | 4,942.00 ms |
+| Ten repeats with no new events | 38.41 ms median, 37.08–43.27 ms range |
+| First check after appending 100 events | 72.88 ms |
+| Initial scan of 1,000,000 events | 48,960.59 ms |
+| Ten repeats at 1,000,000 events with no new events | 39.21 ms median, 37.51–42.59 ms range |
 
 The Feature 13 benchmark remains unmeasured. Its targets are 200 calls per second for five minutes and less than 50 ms of gateway-added p95 latency, with zero errors and flat memory use. The functional suite's elapsed time represents a mix of test setup, intentional failures, delays, and restarts. Sustained throughput, gateway-added latency percentiles, and memory trends require a separate load run.
 
@@ -104,5 +113,5 @@ The Feature 13 benchmark remains unmeasured. Its targets are 200 calls per secon
 
 - Replace the demo identity header with verified caller identity and enforce authorization for approval and tool-registration APIs. Restrict or remove the stub test controls from deployed images.
 - Use managed secrets for tool credentials and support audited rotation. Restrict outbound network access and enforce destination pinning and redirect revalidation in tools that fetch URLs.
-- Anchor audit checkpoints outside the writable database, add retention and pagination, and exercise database backups and restore procedures.
+- Anchor audit checkpoints outside the writable database, restrict audit-list access, set a retention policy, and exercise database backups and restore procedures.
 - Benchmark against a fast upstream with all controls enabled. Measure throughput, gateway-added p95 latency, errors, and memory. Profile Postgres connections and audit-head lock contention under load.
