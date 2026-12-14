@@ -3,6 +3,7 @@
 !requirements.txt
 !approvals.py
 !audit.py
+!background.py
 !database.py
 !demo_tools.py
 !gateway.py

@@ -21,6 +21,7 @@ from starlette.concurrency import run_in_threadpool
 
 import approvals
 import audit
+import background
 import request_logs
 import tool_control
 import tool_filters
@@ -30,6 +31,7 @@ from settings import settings
 
 
 STUB_INVOKE_URL = f"{settings.stub_url.rstrip('/')}/invoke"
+WORKER_POLL_SECONDS = 0.25
 ATTEMPT_DENIALS = {
     "tool_busy": (503, "The tool has reached its concurrency limit."),
     "circuit_open": (503, "The tool circuit is open."),
@@ -120,18 +122,22 @@ async def lifespan(app: FastAPI):
         audit.initialize(connection)
         tool_control.initialize(connection)
         approvals.initialize(connection)
+        background.initialize(connection)
         seed_demo_tools(connection)
     async with httpx.AsyncClient(timeout=settings.tool_timeout_seconds) as client:
         app.state.tool_client = client
         await run_in_threadpool(expire_due_approvals)
         await recover_interrupted_calls(client)
-        expiry_task = create_task(sweep_approval_expiry())
+        workers = [create_task(sweep_approval_expiry()), create_task(run_background_calls(client)),
+                   create_task(run_webhook_deliveries())]
         try:
             yield
         finally:
-            expiry_task.cancel()
-            with suppress(CancelledError):
-                await expiry_task
+            for worker in workers:
+                worker.cancel()
+            for worker in workers:
+                with suppress(CancelledError):
+                    await worker
 
 
 def seed_demo_tools(connection):
@@ -319,6 +325,8 @@ async def run_tool(
     request: Request,
     agent_id: str | None = Header(default=None, alias="X-Agent-ID"),
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    webhook_url: str | None = Header(default=None, alias="X-Webhook-URL"),
+    run_in_background: bool = Query(default=False, alias="background"),
 ):
     request_details = {
         "request_id": request.state.request_id, "agent_id": agent_id, "tool_name": tool_name, "input": None,
@@ -327,6 +335,8 @@ async def run_tool(
         return await deny_call(
             request_details, error_response(400, "invalid_request", "X-Agent-ID and Idempotency-Key are required.")
         )
+    if webhook_url is not None and not run_in_background:
+        return await deny_call(request_details, error_response(400, "invalid_request", "Webhooks require background=true."))
     try:
         tool = await run_in_threadpool(read_tool, tool_name)
         policy = tool_filters.load_config(tool["filters"] if tool else None)
@@ -350,10 +360,15 @@ async def run_tool(
         return await deny_call(request_details, invalid_input)
     try:
         await tool_filters.check_input(tool_input, policy)
+        if webhook_url is not None:
+            await background.checked_destination(webhook_url)
     except tool_filters.FilterBlock as block:
         return await deny_call(request_details, filter_response(block), filter_event=block.audit_event())
+    if webhook_url is not None and not settings.webhook_signing_secret:
+        return await deny_call(request_details, error_response(503, "service_unavailable", "Webhook signing is unavailable."))
     claim = await run_in_threadpool(
-        claim_call, agent_id, idempotency_key, tool_name, canonical_input, tool, policy, request.state.request_id
+        claim_call, agent_id, idempotency_key, tool_name, canonical_input, tool, policy, request.state.request_id,
+        run_in_background, webhook_url,
     )
     if isinstance(claim, CallDenial):
         return await deny_call(request_details, claim.response, claim.operation_id)
@@ -375,6 +390,34 @@ async def run_tool(
         return error_response(503, "service_unavailable", "The gateway could not persist the tool call.")
     finally:
         claim.connection.close()
+
+
+@app.get("/calls/{operation_id}")
+def poll_background_call(operation_id: str, agent_id: str | None = Header(default=None, alias="X-Agent-ID")):
+    if not (agent_id or "").strip():
+        return error_response(400, "invalid_request", "X-Agent-ID is required.")
+    try:
+        with connect_db() as connection:
+            saved = connection.execute("""
+                SELECT saved.response_status, saved.response_body, saved.attempt_count,
+                       approval.state AS approval_state, approval.expires_at
+                FROM tool_calls AS saved LEFT JOIN tool_approvals AS approval USING (operation_id)
+                WHERE saved.operation_id = %s AND saved.agent_id = %s AND saved.background
+            """, (operation_id, agent_id)).fetchone()
+    except psycopg.Error:
+        return error_response(503, "service_unavailable", "The background result is unavailable.")
+    if saved is None:
+        return error_response(404, "call_not_found", "The background call does not exist for this agent.")
+    if saved["response_status"] is not None:
+        return {**json.loads(saved["response_body"]), "http_status": saved["response_status"]}
+    if saved["approval_state"] == "pending":
+        return pending_approval(operation_id, saved["expires_at"])
+    return background_pending(operation_id, saved["attempt_count"])
+
+
+def background_pending(operation_id, attempts=0):
+    status = "running" if attempts else "queued"
+    return JSONResponse({"operation_id": operation_id, "status": status}, status_code=202)
 
 
 @app.post("/approvals/{operation_id}")
@@ -476,6 +519,9 @@ def record_approval_decision(operation_id, actor, decision, request_id):
                     403, "approval_rejected", "The approver rejected the operation.", operation_id=operation_id,
                 ))
 
+            if row["background"]:
+                approvals.record_decision(connection, row, "approved", actor, request_id)
+                return background_pending(operation_id)
             connection.execute("SELECT pg_advisory_lock(hashtextextended(%s, 0))", (operation_id,))
             approvals.record_decision(connection, row, "approved", actor, request_id)
         owned = True
@@ -515,7 +561,8 @@ def read_tool(tool_name):
         ).fetchone()
 
 
-def claim_call(agent_id: str, key: str, tool_name: str, canonical_input: str, tool: dict, policy: dict, request_id: str):
+def claim_call(agent_id: str, key: str, tool_name: str, canonical_input: str, tool: dict, policy: dict, request_id: str,
+               run_in_background: bool, webhook_url: str | None):
     connection = None
     owned = False
     try:
@@ -536,24 +583,27 @@ def claim_call(agent_id: str, key: str, tool_name: str, canonical_input: str, to
                 """
                 INSERT INTO tool_calls
                     (agent_id, idempotency_key, tool_name, canonical_input, operation_id,
-                     dispatch_url, attempt_count, admitted_at, filter_config)
-                VALUES (%s, %s, %s, %s, %s, %s, 0, clock_timestamp(), %s)
+                     dispatch_url, attempt_count, admitted_at, filter_config, background, webhook_url)
+                VALUES (%s, %s, %s, %s, %s, %s, 0, clock_timestamp(), %s, %s, %s)
                 ON CONFLICT (agent_id, idempotency_key) DO NOTHING
                 RETURNING operation_id
                 """,
-                (agent_id, key, tool_name, canonical_input, operation_id, tool["url"], Jsonb(policy)),
+                (agent_id, key, tool_name, canonical_input, operation_id, tool["url"], Jsonb(policy),
+                 run_in_background, webhook_url),
             ).fetchone()
             if created is None:
                 saved = connection.execute(
                     """
                     SELECT saved.tool_name, saved.canonical_input, saved.operation_id,
-                           saved.response_status, saved.response_body, approval.state AS approval_state
+                           saved.response_status, saved.response_body, saved.background, saved.webhook_url,
+                           saved.attempt_count, approval.state AS approval_state
                     FROM tool_calls AS saved LEFT JOIN tool_approvals AS approval USING (operation_id)
                     WHERE saved.agent_id = %s AND saved.idempotency_key = %s
                     """,
                     (agent_id, key),
                 ).fetchone()
-                if saved["tool_name"] != tool_name or saved["canonical_input"] != canonical_input:
+                if (saved["tool_name"] != tool_name or saved["canonical_input"] != canonical_input
+                        or saved["background"] != run_in_background or saved["webhook_url"] != webhook_url):
                     return CallDenial(
                         error_response(409, "idempotency_conflict", "This idempotency key belongs to a different call."),
                         saved["operation_id"],
@@ -570,6 +620,8 @@ def claim_call(agent_id: str, key: str, tool_name: str, canonical_input: str, to
                         ))
                     if pending["response_status"] is not None:
                         return CallReplay(saved["operation_id"], stored_response(pending))
+                if saved["background"]:
+                    return CallReplay(saved["operation_id"], background_pending(saved["operation_id"], saved["attempt_count"]))
                 return CallReplay(saved["operation_id"])
 
             denial = check_admission(connection, agent_id, tool_name)
@@ -579,6 +631,8 @@ def claim_call(agent_id: str, key: str, tool_name: str, canonical_input: str, to
             if tool["risk_level"] == "destructive":
                 expires_at = approvals.request_approval(connection, operation_id, agent_id, tool_name)
                 return pending_approval(operation_id, expires_at)
+            if run_in_background:
+                return background_pending(operation_id)
             # Hold ownership across the admission commit and all outbound attempts.
             connection.execute("SELECT pg_advisory_lock(hashtextextended(%s, 0))", (operation_id,))
         owned = True
@@ -628,7 +682,7 @@ def store_result(claim, result):
             """
             UPDATE tool_calls SET response_status = %s, response_body = %s
             WHERE operation_id = %s AND response_status IS NULL
-            RETURNING agent_id, tool_name, canonical_input, attempt_count, admitted_at
+            RETURNING agent_id, tool_name, canonical_input, attempt_count, admitted_at, webhook_url
             """,
             (response.status_code, response.body, claim.operation_id),
         ).fetchone()
@@ -648,6 +702,9 @@ def store_result(claim, result):
             if isinstance(result, FilteredOutcome):
                 event["filters"] = [result.filter_event]
             audit.append_event(claim.connection, event)
+            if saved["webhook_url"] is not None:
+                background.enqueue_delivery(claim.connection, claim.operation_id, saved["webhook_url"],
+                                            response.status_code, outcome)
     return response
 
 
@@ -662,14 +719,15 @@ def reserve_attempt(claim, tool_name):
         return permit
 
 
-def unfinished_operations():
+def unfinished_operations(run_in_background=False):
     with connect_db() as connection:
         return [
             row["operation_id"] for row in connection.execute("""
                 SELECT saved.operation_id FROM tool_calls AS saved LEFT JOIN tool_approvals USING (operation_id)
-                WHERE saved.response_status IS NULL AND (tool_approvals.state IS NULL OR tool_approvals.state = 'approved')
-                ORDER BY saved.operation_id
-            """)
+                WHERE saved.background = %s AND saved.response_status IS NULL
+                  AND (tool_approvals.state IS NULL OR tool_approvals.state = 'approved')
+                ORDER BY saved.admitted_at, saved.operation_id LIMIT %s
+            """, (run_in_background, 32 if run_in_background else None))
         ]
 
 
@@ -706,15 +764,61 @@ def claim_recovery(operation_id):
 
 async def recover_interrupted_calls(client):
     for operation_id in await run_in_threadpool(unfinished_operations):
-        recovery = await run_in_threadpool(claim_recovery, operation_id)
-        if recovery is None:
-            continue
-        claim, tool_name, canonical_input = recovery
+        await resume_saved_call(client, operation_id)
+
+
+async def resume_saved_call(client, operation_id, *, run_in_background=False):
+    recovery = await run_in_threadpool(claim_recovery, operation_id)
+    if recovery is None:
+        return False
+    claim, tool_name, canonical_input = recovery
+    try:
+        if run_in_background and claim.attempts == 0 and claim.dispatch_url is not None:
+            result = await dispatch_saved_call(client, claim, tool_name, canonical_input)
+        else:
+            result = await recover_call(client, claim, tool_name, canonical_input)
+        await run_in_threadpool(store_result, claim, result)
+    finally:
+        claim.connection.close()
+    return True
+
+
+async def run_background_calls(client):
+    while True:
         try:
-            response = await recover_call(client, claim, tool_name, canonical_input)
-            await run_in_threadpool(store_result, claim, response)
-        finally:
-            claim.connection.close()
+            for operation_id in await run_in_threadpool(unfinished_operations, True):
+                if await resume_saved_call(client, operation_id, run_in_background=True):
+                    break
+            else:
+                await sleep(WORKER_POLL_SECONDS)
+        except psycopg.Error:
+            logger.warning("Background call processing failed.")
+            await sleep(WORKER_POLL_SECONDS)
+
+
+async def run_webhook_deliveries():
+    if not settings.webhook_signing_secret:
+        return
+    while True:
+        try:
+            delivery = await run_in_threadpool(background.claim_delivery)
+            if delivery is None:
+                await sleep(WORKER_POLL_SECONDS)
+                continue
+            try:
+                outcome, block = await background.send_delivery(delivery)
+                if outcome == "delivered":
+                    await run_in_threadpool(background.acknowledge_delivery, delivery)
+                else:
+                    await run_in_threadpool(background.schedule_retry, delivery)
+                if block is not None:
+                    await run_in_threadpool(background.log_block, delivery, block)
+                background.log_delivery(delivery, outcome)
+            finally:
+                delivery.connection.close()
+        except psycopg.Error:
+            logger.warning("Webhook delivery processing failed.")
+            await sleep(WORKER_POLL_SECONDS)
 
 
 async def recover_call(client, claim, tool_name, canonical_input):

@@ -1,6 +1,6 @@
 # Agent Tool Gateway
 
-A FastAPI gateway backed by Postgres, with five named demo tools served by one shared HTTP stub. The demo covers the registry, policy, idempotency, retries, crash recovery, checkpointed auditing, concurrency, filters, and human approval for destructive calls. The [design note](docs/DESIGN.md#what-ive-proven) maps these behaviors to passing tests.
+A FastAPI gateway backed by Postgres, with five named demo tools served by one shared HTTP stub. The demo covers the registry, policy, idempotency, retries, crash recovery, checkpointed auditing, concurrency, filters, durable background calls, signed webhooks, and human approval for destructive calls. The [design note](docs/DESIGN.md#what-ive-proven) maps these behaviors to passing tests.
 
 | File | Contents |
 | --- | --- |
@@ -89,7 +89,6 @@ See [API.md](docs/API.md#tool-contract) for the tool contract and test controls.
 
 ## What I cut and why
 
-- **Feature 9, asynchronous calls and webhooks.** The demo uses synchronous execution and durable approval state. It leaves a general background queue and signed, retried webhook delivery for later.
 - **Feature 11, tool credentials.** The demo tools use fake data and require no secrets. Encrypted storage, credential injection, and rotation were deferred.
 - **Feature 13, sustained performance.** I prioritized feature verification and measured the audit verifier separately. The sustained gateway benchmark is deferred.
 

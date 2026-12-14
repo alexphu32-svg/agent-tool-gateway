@@ -388,6 +388,34 @@ The Feature 12 slice includes checkpoint invalidation, verification, filtered pa
 
 ---
 
+## Entry 32
+
+**What I asked for**
+
+Add durable background calls with agent-scoped polling, signed webhook retries with a stable delivery ID, crash recovery, and URL guard checks. Test restart, redelivery, and signature tampering, then run the full Compose suite.
+
+**What we checked**
+
+All 51 Compose tests passed. The gateway recovered a committed background result after a forced restart with one tool execution. Another agent received `404` when polling the operation. The tests also verified that a destructive background call waits for approval and that a private callback URL is rejected before dispatch. After the receiver returned `503` and the gateway restarted, the callback repeated with the same ID, body bytes, and HMAC. Changing one body byte or the ID failed signature verification. The receiver's `204` acknowledgment was stored after the second attempt.
+
+**Decision**
+
+I reused the call record and operation lock as the durable queue and committed the webhook outbox row with the terminal result. Before delivery, the worker rechecks the URL and pins the connection to a validated public address. Receivers can deduplicate redelivery using the signed delivery ID.
+
+---
+
+## Entry 33
+
+**What I asked for**
+
+Log and commit the tested background calls, webhooks, tests, and documentation. Record how the test receiver was reached and the status of the live demo receiver.
+
+**What we checked**
+
+The Compose test submitted a public-literal callback URL and let the production URL guard validate and pin it. A test-only HTTPX hook in the isolated gateway process then rewrote the outbound connection to a loopback HTTP receiver inside the Compose gateway container. The receiver returned `503` on the first delivery and `204` after restart, with the same delivery ID, body, and signature. The live demo receiver is still awaiting confirmation. The committed runtime and test sources match the image that passed all 51 Compose tests.
+
+---
+
 ## Decisions I made myself
 
 - I chose one stable operation ID per accepted call and reuse it across retries and restarts. Each stub commits the simulated action and its result in one transaction. A repeat request with the same operation ID returns the stored result without repeating the action. If a tool lacks that guarantee and an interruption leaves the outcome ambiguous, the call ends in `failed` with `outcome_unknown`. The gateway never automatically replays that call.

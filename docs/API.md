@@ -1,6 +1,6 @@
 # API specification
 
-The gateway supports `GET /health`, `POST /tools`, `GET /tools`, `POST /tools/{name}/calls`, `POST /approvals/{operation_id}`, `GET /audit`, and `GET /audit/verify`. On startup, it seeds `demo`, `slow`, `flaky`, `personal-data`, `hostile`, and `destructive`, grants `agent-demo` permission to call the seeded stubs, seeds `approver-demo` as an approver, and recovers interrupted calls. Calls require both headers and pass schema and policy checks. Postgres stores the agent-scoped key, dispatch intent, and terminal response. The gateway retries transient failures for the configured replay-safe stub and can recover its committed result at startup or at the attempt limit.
+The gateway supports synchronous tool calls, durable background calls, approvals, and audit verification. On startup, it seeds `demo`, `slow`, `flaky`, `personal-data`, `hostile`, and `destructive`, grants `agent-demo` permission to call them, and seeds `approver-demo` as an approver. Postgres stores agent-scoped keys, dispatch intent, and terminal responses. The gateway resumes background work and pending webhook deliveries after restart.
 
 ## Gateway API
 
@@ -8,8 +8,9 @@ Base URL for local Compose: `http://localhost:8000`. Request and response bodies
 
 | Header | Where | Meaning |
 | --- | --- | --- |
-| `X-Agent-ID` | Required on tool calls and approval decisions | Local interview identity by header. Caller permissions and approval membership are stored separately. |
+| `X-Agent-ID` | Required on tool calls, background polling, and approval decisions | Local interview identity by header. Caller permissions and approval membership are stored separately. |
 | `Idempotency-Key` | Required on tool calls | A nonempty, case-sensitive key unique to the agent's logical call. Generate a new key for a new operation. |
+| `X-Webhook-URL` | Optional on background submissions | Destination for a signed terminal-result notification. |
 | `Content-Type: application/json` | JSON requests | Use for registration and execution requests. |
 | `X-Request-ID` | Gateway responses | Gateway-generated ID for the HTTP request. Replays get a new request ID while sharing the original operation ID. |
 | `Retry-After` | Rate-limit responses | Seconds until capacity is expected to be available, rounded up. |
@@ -97,6 +98,44 @@ The breaker opens after `TOOL_BREAKER_FAILURE_THRESHOLD` consecutive unhealthy o
 
 Blocked attempts consume zero execution attempts. A cap or breaker rejection after admission is stored under the original key. If an earlier attempt may have committed, the gateway uses a known committed result or stores `outcome_unknown`.
 
+### Submit and poll a background call
+
+```http
+POST /tools/demo/calls?background=true HTTP/1.1
+Host: localhost:8000
+Content-Type: application/json
+X-Agent-ID: agent-demo
+Idempotency-Key: background-001
+X-Webhook-URL: https://receiver.example.com/result
+
+{"reference":"example-123"}
+```
+
+The gateway commits the call before returning `202 {"operation_id":"op_7f03","status":"queued"}`. Background calls use the same admission, filters, attempt budget, and execution locks as synchronous calls. A destructive call starts in `pending_approval`, and valid approval queues it. Background mode and the webhook URL are part of the idempotency binding. To retry a submission, use the same key, input, mode, and callback URL.
+
+```http
+GET /calls/op_7f03 HTTP/1.1
+Host: localhost:8000
+X-Agent-ID: agent-demo
+```
+
+Only the submitting agent can poll. An unknown operation, an operation belonging to a different agent, or a synchronous operation returns `404 call_not_found`. Incomplete work returns `202` with `queued`, `running`, or `pending_approval`. The approval state also includes its deadline. A terminal poll returns `200` with the stored result or error, the operation ID, and `http_status` for the original outcome. Polling works whether or not a webhook was requested.
+
+### Receive a signed webhook
+
+`X-Webhook-URL` is optional and requires `background=true`. The gateway applies the URL guard both at submission and before delivery. It connects directly to a validated public IP with the original HTTP authority and TLS identity. Redirects are treated as failed responses.
+
+The terminal result and its outbox row commit together. The callback receives a JSON body with `delivery_id`, `operation_id`, `http_status`, and `outcome`, which contains the stored result or error. The gateway sends the following headers:
+
+| Header | Value |
+| --- | --- |
+| `X-Webhook-Delivery-ID` | The stable delivery ID, also present in the body. |
+| `X-Webhook-Signature` | `sha256=` followed by the hexadecimal HMAC-SHA256 signature. |
+
+Verify the signature with `WEBHOOK_SIGNING_SECRET` over the delivery ID encoded as UTF-8, one literal `.` byte, then the exact HTTP body bytes. Compare with a constant-time equality check, then use the delivery ID to deduplicate. Compose provides a local demo key. Set a private key for a deployed receiver.
+
+A `2xx` response acknowledges delivery. Connection failures, non-`2xx` responses, and destinations blocked at delivery time are retried with durable exponential backoff. `WEBHOOK_RETRY_BASE_SECONDS` defaults to one second and `WEBHOOK_RETRY_MAX_SECONDS` defaults to 60 seconds. A restart can cause redelivery if the receiver got a callback before the gateway stored its acknowledgment. The callback body and delivery ID stay the same, and a webhook retry leaves the tool outcome intact.
+
 ### Approve or reject a destructive call
 
 A permitted call to a `destructive` tool uses the caller's existing admission and returns `202` with the operation ID, `status: "pending_approval"`, and `expires_at`. The approval window is `APPROVAL_TTL_SECONDS` (default `300`). Retrying the same key and input returns the pending state or the stored terminal response. A pending approval remains pending across gateway restarts.
@@ -110,7 +149,7 @@ X-Agent-ID: approver-demo
 {"decision":"approve"}
 ```
 
-Use `approve` or `reject`. Only stored approvers can decide, and a caller cannot decide their own request even if they are an approver. An approval resumes the original call through its stored input filters and normal execution controls. The approval request returns the terminal result. Concurrent decisions share a Postgres row lock, and a second decision receives `409 approval_decided`.
+Use `approve` or `reject`. Only stored approvers can decide, and a caller cannot decide their own request even if they are an approver. An approval resumes the original call through its stored input filters and normal execution controls. The approval request returns the terminal result for a synchronous call or `202 queued` for a background call. Concurrent decisions share a Postgres row lock, and a second decision receives `409 approval_decided`.
 
 | HTTP status | Error code | When returned |
 | --- | --- | --- |
@@ -246,3 +285,4 @@ Gateway and stub requests emit JSON `http_request` records with a request ID, ro
 - 2026-12-14 — Added durable approval for destructive calls using a separately seeded approver, with audited decisions and expiry.
 - 2026-12-14 — Seeded five named demo stubs in the shared service and added correlated JSON request and per-tool attempt logs.
 - 2026-12-14 — Added checkpointed audit verification, suffix deletion detection, and filtered snapshot pagination.
+- 2026-12-14 — Added durable background calls, agent-scoped polling, and signed webhook redelivery.

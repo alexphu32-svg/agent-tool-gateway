@@ -55,7 +55,7 @@ def lock_for_decision(connection, operation_id):
     # Read after acquiring the lock so a concurrent expiry's terminal result is already visible.
     saved = connection.execute(
         """
-        SELECT agent_id, tool_name, dispatch_url, filter_config, canonical_input, response_status, response_body
+        SELECT agent_id, tool_name, dispatch_url, filter_config, canonical_input, response_status, response_body, background
         FROM tool_calls WHERE operation_id = %s
         """,
         (operation_id,),

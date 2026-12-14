@@ -157,25 +157,26 @@ async def check_urls(value):
             if not candidates and URL_SCHEME.match(text.strip()):
                 candidates = [text.strip()]
         for candidate in candidates:
-            try:
-                if any(char.isspace() or ord(char) < 32 or char == "\\" for char in candidate):
-                    raise ValueError
-                target = urlsplit(candidate)
-                host = target.hostname
-                if target.scheme not in {"http", "https"} or not host or target.username is not None or "%" in host:
-                    raise ValueError
-                port = target.port
-                if port == 0:
-                    raise ValueError
-                if port is None:
-                    port = 443 if target.scheme == "https" else 80
-            except ValueError as error:
-                raise FilterBlock("url_guard", "url_invalid", 403) from error
-
-            address = (host, port)
+            address = web_url_address(candidate)
             if address not in resolved:
-                await require_public_addresses(host, port)
+                await require_public_addresses(*address)
                 resolved.add(address)
+
+
+def web_url_address(candidate):
+    try:
+        if any(char.isspace() or ord(char) < 32 or char == "\\" for char in candidate):
+            raise ValueError
+        target = urlsplit(candidate)
+        host = target.hostname
+        if target.scheme not in {"http", "https"} or not host or target.username is not None or "%" in host:
+            raise ValueError
+        port = target.port
+        if port == 0:
+            raise ValueError
+        return host, port if port is not None else (443 if target.scheme == "https" else 80)
+    except ValueError as error:
+        raise FilterBlock("url_guard", "url_invalid", 403) from error
 
 
 async def require_public_addresses(host, port):
@@ -194,6 +195,7 @@ async def require_public_addresses(host, port):
             raise FilterBlock("url_guard", "url_resolution_failed", 403) from error
     if not addresses or any(not address.is_global or address.is_multicast for address in addresses):
         raise FilterBlock("url_guard", "url_not_public", 403)
+    return addresses
 
 
 async def read_output(response, policy, *, envelope=False):

@@ -104,9 +104,12 @@ def terminal_audit_events(operation_id):
 
 
 @contextmanager
-def running_gateway(port, *, stdout=subprocess.DEVNULL, **settings_overrides):
+def running_gateway(port, *, stdout=subprocess.DEVNULL, launcher=None, **settings_overrides):
+    command = ["-m", "uvicorn", "gateway:app", "--port", str(port), "--log-level", "warning", "--no-access-log"]
+    if launcher is not None:
+        command = ["-c", launcher, str(port)]
     process = subprocess.Popen(
-        [sys.executable, "-m", "uvicorn", "gateway:app", "--port", str(port), "--log-level", "warning", "--no-access-log"],
+        [sys.executable, *command],
         env={**environ, **settings_overrides},
         stdout=stdout,
     )

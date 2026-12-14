@@ -20,6 +20,9 @@ class Settings:
     tool_breaker_cooldown_seconds: float = float(getenv("TOOL_BREAKER_COOLDOWN_SECONDS", "10"))
     rate_limit_per_minute: int = int(getenv("RATE_LIMIT_PER_MINUTE", "10"))
     approval_ttl_seconds: int = int(getenv("APPROVAL_TTL_SECONDS", "300"))
+    webhook_signing_secret: str = getenv("WEBHOOK_SIGNING_SECRET", "")
+    webhook_retry_base_seconds: float = float(getenv("WEBHOOK_RETRY_BASE_SECONDS", "1"))
+    webhook_retry_max_seconds: float = float(getenv("WEBHOOK_RETRY_MAX_SECONDS", "60"))
 
 
 settings = Settings()
@@ -39,3 +42,7 @@ if settings.rate_limit_per_minute < 1:
     raise ValueError("RATE_LIMIT_PER_MINUTE must be at least 1.")
 if not 0 < settings.approval_ttl_seconds <= 2_147_483_647:
     raise ValueError("APPROVAL_TTL_SECONDS must be a positive Postgres integer.")
+if not isfinite(settings.webhook_retry_max_seconds) or not (
+    0 < settings.webhook_retry_base_seconds <= settings.webhook_retry_max_seconds
+):
+    raise ValueError("Webhook retry delay must be positive and at most WEBHOOK_RETRY_MAX_SECONDS.")
