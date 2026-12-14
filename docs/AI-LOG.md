@@ -350,7 +350,21 @@ The staged sources match the Compose image that passed all 42 tests. The commit 
 
 ---
 
+## Entry 29
+
+**What I asked for**
+
+Finish the handoff docs, map Features 1–8 and 10 to passing tests, document scope cuts and performance status, and commit the docs with both pending decision notes after a fresh Compose run.
+
+**What we checked**
+
+Verified all 38 test links in the design map against their source definitions. All 42 tests passed on a separate Compose project with a new Postgres volume. The audit verifier returned `ok` afterward. Removed the test project and its volume while the demo stack continued running. The README records that the sustained performance targets remain unmeasured, and the docs commit includes both pending approval and URL guard decision bullets.
+
+---
+
 ## Decisions I made myself
 
 - I chose one stable operation ID per accepted call and reuse it across retries and restarts. Each stub commits the simulated action and its result in one transaction. A repeat request with the same operation ID returns the stored result without repeating the action. If a tool lacks that guarantee and an interruption leaves the outcome ambiguous, the call ends in `failed` with `outcome_unknown`. The gateway never automatically replays that call.
 - I chose one terminal audit outcome per accepted operation, with separate denial and replay events for individual requests.
+- I chose to seed a separate approver identity and use the existing `X-Agent-ID` header for approval requests. Balaji confirmed this setup.
+- I chose to inspect URL-valued strings throughout nested JSON, including arrays. Free-text URL coverage remains unconfirmed.

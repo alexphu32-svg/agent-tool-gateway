@@ -1,56 +1,13 @@
-# Agent Tool Gateway: solo online build
+# Agent Tool Gateway
 
-You build a backend service **from scratch**, on your own, in one online session of about 3½–4 hours. We stay on the Google Meet call with you the whole time. There's no starter code. You get this brief, three empty templates, and an empty repo.
+A FastAPI gateway backed by Postgres, with five named demo tools served by one shared HTTP stub. The demo covers the registry, policy, idempotency, retries, crash recovery, auditing, concurrency, filters, and human approval for destructive calls. The [design note](docs/DESIGN.md#what-ive-proven) maps these behaviors to passing tests.
 
-**In numbers:** 13 features worth 100 points. Points count only for features a test proves. Nobody is expected to reach 100, and in this time frame that's even more true.
-
-Use AI coding tools as much as you like. We're testing how you direct and check them, and whether what you ship is correct and proven.
-
-## What's in this folder
-
-| File | What it is | Time |
-|---|---|---|
-| `brief/1-overview.md` | What you're building, the schedule, the rules | 10 min |
-| `brief/2-build-spec.md` | What the service must do, and how we'll check it | 15 min |
-| `brief/3-session.md` | How the online session works: the call, the chat, check-ins | 5 min |
-| `docs/DESIGN.md` | Template for your design note, due at T+0:45 | — |
-| `docs/API.md` | Template for your API reference. We use it to run our checks. | — |
-| `docs/AI-LOG.md` | Template for your AI log. Fill it in as you go. | — |
-
-Copy the `docs/` folder into your repo and fill the templates in there.
-
-Times are given as **T+h:mm** from the moment we start the call.
-
-## Your first 45 minutes
-
-| Time | Do this |
-|---|---|
-| T+0:00–0:30 | Read the three brief files in order. Post questions in the Meet chat as they come up. |
-| T+0:30–0:45 | Write `docs/DESIGN.md`: one page of bullets, not polished prose. Commit it and say "design in" in the chat. |
-| T+0:45 | Short check-in: you walk us through the design note on screen share, 5–10 minutes. |
-| After the check-in | Set up the project and build. |
-
-Design first, code second. Don't start the project setup before your design note is in.
-
-## What you need on your machine
-
-- A stable connection, Google Meet in a browser, and a working mic and camera
-- Screen sharing allowed for your browser (check this before the session)
-- Docker Desktop, running
-- Git, and access to the repo we share with you
-- Your editor, plus Python 3.11 or later if you want to run code outside Docker
-- Your AI coding tool, for example Claude Code. Use it freely, but not in the final live session.
-
-## What your first working setup should have
-
-Before you start on features, get to this point and commit it:
-
-- **One command starts everything:** your gateway, Postgres and your stub tools.
-- **A health endpoint**, so you can see it's up.
-- **One command runs your tests.**
-- **Settings come from environment variables:** database address, timeouts, retry count, rate limit.
-
-Keep this to about 20–30 minutes. Time is tight.
+| File | Contents |
+| --- | --- |
+| [Build specification](brief/2-build-spec.md) | Feature list and acceptance checks |
+| [Design](docs/DESIGN.md) | Implemented decisions and test evidence |
+| [API](docs/API.md) | Call, approval, audit, and tool contracts |
+| [AI log](docs/AI-LOG.md) | Decisions, changes, and verification history |
 
 ## How to run
 
@@ -64,13 +21,32 @@ The gateway is available at `http://localhost:8000/health`. It returns `200` whe
 
 ## How to test
 
-With the stack running, execute the smoke test:
+With the stack running, execute the full integration suite:
 
 ```sh
 docker compose exec -T gateway python -m unittest discover -s tests
 ```
 
 The smoke tests check gateway health, call all five named stubs, and verify request ID and tool latency logging. The tool-call tests use the default quota and retry settings. They cover registration, schema and permission denials, concurrent admission, quota persistence across a gateway restart, idempotent replays and conflicts, and scripted retry and timeout outcomes.
+
+To run the suite against a fresh Postgres volume, create a separate Compose project. Its generated name and automatically assigned host port let it run alongside the demo stack.
+
+```powershell
+$testProject = 'gateway-check-' + [guid]::NewGuid().ToString('N').Substring(0, 8)
+$originalGatewayPort = $env:GATEWAY_PORT
+try {
+    $env:GATEWAY_PORT = '0'
+    docker compose -p $testProject up --build --wait
+    if ($LASTEXITCODE -ne 0) { throw 'The test stack did not start.' }
+    docker compose -p $testProject exec -T gateway python -m unittest discover -s tests -v
+    if ($LASTEXITCODE -ne 0) { throw 'The integration suite failed.' }
+} finally {
+    docker compose -p $testProject down --volumes
+    $env:GATEWAY_PORT = $originalGatewayPort
+}
+```
+
+The handoff run passed all 42 tests on a fresh Postgres volume. After the suite, `GET /audit/verify` returned `{"status":"ok"}`.
 
 ## Demo calls
 
@@ -104,20 +80,29 @@ Omit `delay_seconds` to demonstrate variable latency from one to ten seconds. Wi
 
 See [API.md](docs/API.md#tool-contract) for the tool contract and test controls. To view JSON request and tool-attempt records, run `docker compose logs --no-log-prefix gateway stub`.
 
-## What you hand in at the end
+## Decisions and trade-offs
 
-- Your repo, pushed, with its full git history
-- Everything starts with one command
-- Tests pass with one command
-- `docs/DESIGN.md`, `docs/API.md` and `docs/AI-LOG.md`, filled in
-- A `README.md` of your own, with these sections:
-  - **How to run**
-  - **How to test**
-  - **Decisions and trade-offs**
-  - **What I cut, and why**
-  - **Performance numbers:** what you measured and how (or why you skipped it)
-  - **What I'd do before production**
+- Tool permissions and approver membership are separate Postgres records. The local demo uses `X-Agent-ID` for the caller and the separately seeded `approver-demo` identity.
+- Postgres keeps the admission window, operation ownership, attempt count, and terminal result durable. The gateway reuses the operation ID across attempts and checks for a committed stub result before resending after a crash. An interrupted tool without replay guarantees can end in `outcome_unknown`.
+- Postgres advisory locks release execution slots on session loss. The gateway rejects excess attempts immediately with `503 tool_busy` and admits one shared breaker probe after cooldown.
+- Audit events store input shape and filter decisions. Terminal results and their audit records commit together. The URL guard checks supplied URL values and DNS answers, and tools that fetch URLs remain responsible for their connection and redirect checks.
 
-Short bullets are fine for every section.
+## What I cut and why
 
-Start with [`brief/1-overview.md`](brief/1-overview.md).
+- **Feature 9, asynchronous calls and webhooks.** The demo uses synchronous execution and durable approval state. It leaves a general background queue and signed, retried webhook delivery for later.
+- **Feature 11, tool credentials.** The demo tools use fake data and require no secrets. Encrypted storage, credential injection, and rotation were deferred.
+- **Feature 12, audit at scale.** The verifier walks the audit chain to detect SQL edits and interior gaps. Pagination, suffix deletion detection, and checkpointed verification were deferred.
+- **Feature 13, sustained performance.** I prioritized correctness and failure-path verification for Features 1–8 and 10 over building and running a separate benchmark.
+
+## Performance status
+
+The functional suite checks a 50-request burst against the rolling quota and a 20-request burst against a five-slot cap. JSON logs expose gateway request duration and upstream attempt duration for diagnosis. These checks exercise admission and timing instrumentation.
+
+The Feature 13 benchmark remains unmeasured. Its targets are 200 calls per second for five minutes and less than 50 ms of gateway-added p95 latency, with zero errors and flat memory use. The functional suite's elapsed time represents a mix of test setup, intentional failures, delays, and restarts. Sustained throughput, gateway-added latency percentiles, and memory trends require a separate load run.
+
+## What I'd do before production
+
+- Replace the demo identity header with verified caller identity and enforce authorization for approval and tool-registration APIs. Restrict or remove the stub test controls from deployed images.
+- Use managed secrets for tool credentials and support audited rotation. Restrict outbound network access and enforce destination pinning and redirect revalidation in tools that fetch URLs.
+- Anchor audit checkpoints outside the writable database, add retention and pagination, and exercise database backups and restore procedures.
+- Benchmark against a fast upstream with all controls enabled. Measure throughput, gateway-added p95 latency, errors, and memory. Profile Postgres connections and audit-head lock contention under load.

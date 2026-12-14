@@ -1,10 +1,10 @@
 # Design note
 
-Features 1–6 first. Choices beyond the agreed idempotency and recovery contract are proposals.
+The Compose demo covers Features 1–8 and 10. The test map below records the behavior exercised for each feature.
 
 ## 1. Data model
 
-- Postgres tables for tools (name, URL, schema, settings), permissions (agent, tool), admissions (agent, tool, time), calls (agent, key, tool, canonical input, operation ID, state, attempts, result), and audit (sequence, previous hash, event).
+- Postgres stores the tool registry and policy, agent permissions, rolling admissions, operation IDs and results, breaker state, approval decisions and deadlines, and the audit chain.
 
 ## 2. Rate limit
 
@@ -34,14 +34,9 @@ Features 1–6 first. Choices beyond the agreed idempotency and recovery contrac
 
 - Size/depth → schema → input filters → permission → replay or admission → breaker/cap → dispatch → output filters → terminal commit. Validate early and authorize access to stored results.
 
-## 8. Features 9–13
+## 8. Human approval
 
 - Destructive calls persist an approval record and deadline in Postgres. `approver-demo` is seeded separately from the requester and uses the existing `X-Agent-ID` header. Balaji approved this identity setup for the local demo. Row locks serialize decisions and expiry. Approval resumes the original operation under its existing execution lock. Rejection and expiry commit a zero-attempt terminal result with their audit events.
-- Extend calls with durable background work, a signed webhook outbox, and versioned encrypted credentials. Add audit pagination, tail verification, and checkpoints. Measure throughput and gateway latency under load.
-
-## 9. Not building
-
-- Defer 7–13 until 1–6 pass to protect time for failure and concurrency tests.
 
 ## Changes during the day
 
@@ -50,11 +45,16 @@ Features 1–6 first. Choices beyond the agreed idempotency and recovery contrac
 
 ## What I've proven
 
-Verification scenarios for Features 1–6.
+| Feature | Passing Compose tests | Verified behavior |
+| --- | --- | --- |
+| **1. Tool registry** | [`test_registered_tool_is_listed_and_callable_with_permission`](../tests/test_tool_calls.py#L426), [`test_registration_rejects_invalid_fields`](../tests/test_tool_calls.py#L456), [`test_duplicate_registration_preserves_existing_tool`](../tests/test_tool_calls.py#L472), [`test_schema_rejection_sends_zero_stub_requests`](../tests/test_tool_calls.py#L484) | Registration and listing work through the API. Only the permitted agent dispatches. Invalid registration and invalid call input return `422`, and duplicate registration returns `409` without replacing the tool. |
+| **2. Policy engine** | [`test_forbidden_call_sends_zero_stub_requests`](../tests/test_tool_calls.py#L496), [`test_exactly_ten_of_fifty_simultaneous_calls_reach_stub`](../tests/test_tool_calls.py#L505), [`test_quota_survives_gateway_restart_and_reopens_as_a_call_ages_out`](../tests/test_tool_calls.py#L521) | Forbidden calls send zero requests. A burst of 50 allows 10 and returns 40 responses with `429`. The rolling quota survives restart and reopens as admissions age out. |
+| **3. Idempotency** | [`test_in_flight_and_completed_replays_return_the_same_stored_result`](../tests/test_tool_calls.py#L560), [`test_key_conflicts_across_tools_and_inputs_but_is_scoped_to_agent`](../tests/test_tool_calls.py#L602), [`test_replay_returns_the_original_result_at_full_quota`](../tests/test_tool_calls.py#L637) | In-flight and completed replays return the original result. Key conflicts return `409` before dispatch. A replay at full quota uses the original admission. |
+| **4. Retries** | [`test_retry_recovers_after_5xx_and_timeout_with_one_effect`](../tests/test_tool_calls.py#L180), [`test_final_lookup_recovers_a_commit_without_an_extra_attempt`](../tests/test_tool_calls.py#L203), [`test_retry_budget_exhaustion_is_stored_with_no_effect`](../tests/test_tool_calls.py#L211), [`test_timed_out_attempts_without_a_visible_commit_remain_ambiguous`](../tests/test_tool_calls.py#L221), [`test_tool_4xx_gets_no_retry`](../tests/test_tool_calls.py#L232) | Backoff grows after a `5xx` and a timeout. Attempts reuse one ID and produce one effect. The final lookup can recover a commit, exhausted budgets and ambiguous timeouts are stored, and a tool `4xx` ends retries. |
+| **5. Crash safety** | [`test_gateway_restart_recovers_committed_result_without_resending`](../tests/test_tool_calls.py#L240), [`test_gateway_restart_does_not_resend_to_a_tool_without_replay_guarantees`](../tests/test_tool_calls.py#L302), [`test_startup_lookup_miss_allows_only_the_remaining_attempt`](../tests/test_tool_calls.py#L371) | A crash after the replay-safe stub commits recovers the original result with one execution, one lookup, and one durable effect. An interrupted call without replay guarantees ends in `outcome_unknown` without a resend. A startup lookup miss preserves the remaining attempt budget. |
+| **6. Tamper-evident audit** | [`test_concurrent_terminal_and_denial_appends_form_one_chain`](../tests/test_audit.py#L69), [`test_terminal_replay_and_denials_have_separate_sanitized_events`](../tests/test_audit.py#L95), [`test_verify_detects_direct_sql_edit`](../tests/test_audit.py#L151), [`test_verify_detects_middle_row_deletion`](../tests/test_audit.py#L161), [`test_audit_insert_failure_rolls_back_terminal_result`](../tests/test_audit.py#L168) | Concurrent writes form one chain. Denials and replays have separate sanitized events. The verifier reports the first tampered or missing interior record. An audit insert failure rolls back the terminal result. |
+| **7. Concurrency controls** | [`test_twenty_call_burst_admits_five_without_queueing`](../tests/test_tool_control.py#L65), [`test_gateway_crash_releases_a_slot_shared_with_other_gateways`](../tests/test_tool_control.py#L86), [`test_open_circuit_blocks_retries_and_allows_one_probe_after_cooldown`](../tests/test_tool_control.py#L126), [`test_retry_must_acquire_a_new_slot`](../tests/test_tool_control.py#L167) | Five of 20 calls reach the stub at a cap of five. Gateway death releases its slots. Exactly one probe runs after cooldown, and retries check the breaker and acquire a fresh slot. |
+| **8. Safety filters** | [`test_url_guard_blocks_internal_and_non_web_urls_without_dispatch`](../tests/test_tool_filters.py#L52), [`test_url_guard_rejects_a_dns_answer_containing_a_private_address`](../tests/test_tool_filters.py#L74), [`test_url_guard_blocks_url_valued_strings_in_nested_json`](../tests/test_tool_filters.py#L84), [`test_masking_applies_to_the_live_and_recovered_result_before_storage_and_replay`](../tests/test_tool_filters.py#L95), [`test_input_limits_and_injection_are_audited_before_execution`](../tests/test_tool_filters.py#L123), [`test_untrusted_output_blocks_shape_size_and_injected_instructions`](../tests/test_tool_filters.py#L139), [`test_filter_configuration_validation_and_runtime_failure_are_closed`](../tests/test_tool_filters.py#L159) | URL-valued strings in nested objects and arrays are checked, including DNS answers. Input limits and injection blocks prevent dispatch. Masked results are stored and replayed, unsafe outputs are blocked, and invalid policy fails closed with audit evidence. Free-text URL coverage remains unconfirmed. |
+| **10. Human approval** | [`test_requester_cannot_self_approve_even_with_approver_role`](../tests/test_approvals.py#L58), [`test_pending_call_survives_restart_and_expires_without_dispatch`](../tests/test_approvals.py#L78), [`test_seeded_approver_dispatches_once_even_when_two_decisions_race`](../tests/test_approvals.py#L108), [`test_seeded_approver_can_reject_without_dispatch`](../tests/test_approvals.py#L135) | Self-approval is denied even with approver membership. Pending requests survive restart. Rejection and expiry make zero execution attempts. Two concurrent decisions result in one valid approval and one execution. |
 
-1. **Registry (4)** — The Compose suite verifies registration, listing, and execution by an authorized agent. Invalid registrations return `422`, duplicate names return `409`, and invalid call input gets a field-specific `422` with zero stub requests.
-2. **Policy (10)** — Check 403 and a 50-call burst with 10 admitted and 40 responses with 429. Throttling persists after restart within the window.
-3. **Idempotency (10)** — Replay in flight and after completion. Check matching results, one delivery, and one effect. Changed tool or input returns 409 with no dispatch.
-4. **Retries (6)** — Script 5xx, timeout, then success. Check increasing delays, stable ID, retry exhaustion, and immediate stop on 4xx.
-5. **Crash safety (10)** — The Compose tests kill a gateway process after the tool applies the request and before the gateway stores the result. For the replay-safe stub, startup recovers the original result with one execution, one lookup, and one durable effect. For a tool without replay guarantees, startup stores `failed` with `outcome_unknown` and the tool receives exactly one execution request in total. Another test verifies lookup before resend and preservation of the remaining attempt budget. Crash points before dispatch and after gateway commit, plus audit verification, remain planned.
-6. **Audit (10)** — Verify one complete chain under concurrent writes. Edit and delete an interior row in separate runs. Expect the broken record or gap from `GET /audit/verify`.
+The crash tests cover the interval after the tool applies its effect and before the gateway commits its result. Separate crash tests before dispatch and after the gateway commit remain follow-up work. The [README](../README.md#what-i-cut-and-why) records the deferred features and benchmark status.
