@@ -478,6 +478,18 @@ The README records the isolated Compose setup, the five-minute offered load, the
 
 ---
 
+## Entry 38
+
+**What I asked for**
+
+Connect the GitHub repository `alexphu32-svg/agent-tool-gateway` as `origin`, push `main`, and verify that the remote includes Feature 13 benchmark commit `7c97027`.
+
+**Handoff**
+
+The handoff is from the local `main` branch. It includes the tested credential changes and the Feature 13 results, which are marked measured with the target unmet. The local archive and untracked files are outside the handoff.
+
+---
+
 ## Decisions I made myself
 
 - I chose one stable operation ID per accepted call and reuse it across retries and restarts. Each stub commits the simulated action and its result in one transaction. A repeat request with the same operation ID returns the stored result without repeating the action. If a tool lacks that guarantee and an interruption leaves the outcome ambiguous, the call ends in `failed` with `outcome_unknown`. The gateway never automatically replays that call.
