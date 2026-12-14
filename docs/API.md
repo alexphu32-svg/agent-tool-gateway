@@ -1,6 +1,6 @@
 # API specification
 
-The gateway supports `GET /health`, `POST /tools`, `GET /tools`, and `POST /tools/{name}/calls`. On startup, it seeds `demo`, grants `agent-demo` permission to use it, and recovers interrupted calls. Calls require both headers and pass schema and policy checks. Postgres stores the agent-scoped key, dispatch intent, and terminal response. The gateway retries transient failures for the configured replay-safe stub and can recover its committed result at startup or at the attempt limit. Audit remains planned.
+The gateway supports `GET /health`, `POST /tools`, `GET /tools`, `POST /tools/{name}/calls`, and `GET /audit/verify`. On startup, it seeds `demo`, grants `agent-demo` permission to use it, and recovers interrupted calls. Calls require both headers and pass schema and policy checks. Postgres stores the agent-scoped key, dispatch intent, and terminal response. The gateway retries transient failures for the configured replay-safe stub and can recover its committed result at startup or at the attempt limit.
 
 ## Gateway API
 
@@ -98,10 +98,13 @@ GET /audit/verify HTTP/1.1
 Host: localhost:8000
 ```
 
-A completed check returns `200` with `{"status":"ok"}` or a broken record or gap, for example `{"status":"broken","sequence":12,"reason":"hash_mismatch"}` or `{"status":"broken","sequence":12,"reason":"missing_record"}`. Feature 6 covers edits and interior deletions. Detection of a deleted suffix is part of feature 12. A verifier that cannot run returns `503 service_unavailable`.
+A completed check returns `200` with `{"status":"ok"}` or the first broken record or gap, for example `{"status":"broken","sequence":12,"reason":"hash_mismatch"}` or `{"status":"broken","sequence":12,"reason":"missing_record"}`. Verification reads a consistent snapshot and detects edits and interior deletions. Detection of a deleted suffix is part of feature 12. A verifier that cannot run returns `503 service_unavailable`.
 
-- Every accepted operation has exactly one terminal `operation_terminal` event, committed with its final state and stored result. It includes the operation ID, agent, tool, redacted input, outcome, timestamps, and outbound execution attempt count. A read-only lookup is not an execution attempt.
-- Every denied call request is a separate `request_denied` event with its request ID, reason, and operation ID when applicable. Every matching replay is a separate `request_replayed` event with its request ID and the original operation ID. Neither adds a terminal outcome. Audit events omit personal-data values, and enabled filters record the filter name and reason for blocks or changes.
+A Postgres row lock on the chain head serializes appends. Each record hashes its sequence, predecessor hash, and canonical JSON event with SHA-256. The event and updated head commit together.
+
+- The gateway commits one `operation_terminal` event with each operation's terminal result, including results recovered at startup. The event includes the operation ID, agent and tool identifiers, input summary, HTTP status, outcome, admission and event timestamps, and the durable attempt count. Read-only lookups consume zero attempts. Completed operations from before audit was enabled have no backfilled terminal events.
+- Each denied call writes a `request_denied` event with its request ID, reason, and original operation ID when applicable. Each matching replay writes a `request_replayed` event with its request ID and the original operation ID, including while it waits for the result. These request events leave the terminal event count unchanged.
+- The input summary records the top-level shape and, for objects or arrays, the field or item count. Requests rejected before parsing have a `null` summary. The audit log omits input field names and values, result bodies, idempotency keys, and free-form error text.
 
 ## Tool contract
 
@@ -150,3 +153,4 @@ Stub errors use the same `{"error":{"code":"…","message":"…"}}` envelope wit
 - 2026-12-14 — Added tool registration with schema validation, duplicate-name handling, and separate call permissions.
 - 2026-12-14 — Added per-attempt deadlines, exponential backoff, and live result recovery from the replay-safe stub.
 - 2026-12-14 — Added startup recovery with durable attempt counts and a result lookup before resending interrupted calls.
+- 2026-12-14 — Added the Postgres audit chain, atomic terminal auditing, separate denial and replay events, and `GET /audit/verify`.

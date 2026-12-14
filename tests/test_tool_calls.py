@@ -92,6 +92,17 @@ def remove_test_tool(tool):
         connection.execute("DELETE FROM tools WHERE name = %s", (tool,))
 
 
+def terminal_audit_events(operation_id):
+    with connect_db() as connection:
+        return [row["event"] for row in connection.execute(
+            """
+            SELECT event FROM audit_events
+            WHERE event->>'operation_id' = %s AND event->>'type' = 'operation_terminal'
+            """,
+            (operation_id,),
+        )]
+
+
 @contextmanager
 def running_gateway(port, **settings_overrides):
     process = subprocess.Popen(
@@ -260,6 +271,7 @@ class ToolCallTest(unittest.TestCase):
                 operation_id = committed["operation_id"]
                 self.assertEqual(committed["attempt_count"], 1)
                 self.assertIsNone(committed["response_status"])
+                self.assertEqual(terminal_audit_events(operation_id), [])
                 self.assertFalse(initial.done())
                 process.kill()
                 self.assertEqual(process.wait(timeout=5), -SIGKILL)
@@ -278,6 +290,11 @@ class ToolCallTest(unittest.TestCase):
                 "result": committed["execution_body"],
             })
             self.assertEqual(stub_counts(), after_recovery)
+        events = terminal_audit_events(operation_id)
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["status"], "succeeded")
+        self.assertEqual(events[0]["http_status"], 200)
+        self.assertEqual(events[0]["attempt_count"], 1)
         self.assert_script_attempts(reference, operation_id, 1)
         self.assert_stub_effects(operation_id, 1)
 
@@ -337,6 +354,12 @@ class ToolCallTest(unittest.TestCase):
                     self.assertEqual(body["status"], "failed")
                     self.assertEqual(body["error"]["code"], "outcome_unknown")
                     self.assertEqual(self.scripted_result(request), (502, body))
+                events = terminal_audit_events(operation_id)
+                self.assertEqual(len(events), 1)
+                self.assertEqual(events[0]["status"], "failed")
+                self.assertEqual(events[0]["http_status"], 502)
+                self.assertEqual(events[0]["reason"], "outcome_unknown")
+                self.assertEqual(events[0]["attempt_count"], 1)
                 self.assertEqual(executions, [operation_id])
                 self.assertEqual(lookups, [])
             finally:

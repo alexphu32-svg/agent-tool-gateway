@@ -1,6 +1,7 @@
 *
 !Dockerfile
 !requirements.txt
+!audit.py
 !database.py
 !gateway.py
 !settings.py

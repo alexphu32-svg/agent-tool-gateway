@@ -17,6 +17,7 @@ from jsonschema import Draft202012Validator, SchemaError, ValidationError
 from psycopg.types.json import Jsonb
 from starlette.concurrency import run_in_threadpool
 
+import audit
 from database import connect_db
 from settings import settings
 
@@ -36,6 +37,18 @@ class CallClaim:
     dispatch_url: str | None = None
     connection: psycopg.Connection | None = None
     attempts: int | None = 0
+
+
+@dataclass(frozen=True)
+class CallReplay:
+    operation_id: str
+    response: Response | None = None
+
+
+@dataclass(frozen=True)
+class CallDenial:
+    response: Response
+    operation_id: str | None = None
 
 
 @asynccontextmanager
@@ -93,8 +106,10 @@ async def lifespan(app: FastAPI):
         connection.execute("""
             ALTER TABLE tool_calls
                 ADD COLUMN IF NOT EXISTS dispatch_url text,
-                ADD COLUMN IF NOT EXISTS attempt_count integer
+                ADD COLUMN IF NOT EXISTS attempt_count integer,
+                ADD COLUMN IF NOT EXISTS admitted_at timestamptz
         """)
+        audit.initialize(connection)
     async with httpx.AsyncClient(timeout=settings.tool_timeout_seconds) as client:
         app.state.tool_client = client
         await recover_interrupted_calls(client)
@@ -106,9 +121,9 @@ app = FastAPI(title="Tool Gateway", lifespan=lifespan)
 
 @app.middleware("http")
 async def add_request_id(request: Request, call_next):
-    request_id = uuid4().hex
+    request.state.request_id = uuid4().hex
     response = await call_next(request)
-    response.headers["X-Request-ID"] = request_id
+    response.headers["X-Request-ID"] = request.state.request_id
     return response
 
 
@@ -131,6 +146,14 @@ def error_response(status_code, code, message, *, field=None, operation_id=None,
     if operation_id is not None:
         body.update(operation_id=operation_id, status="failed")
     return JSONResponse(status_code=status_code, content=body, headers=headers)
+
+
+@app.get("/audit/verify")
+def verify_audit():
+    try:
+        return audit.verify_chain()
+    except psycopg.Error:
+        return error_response(503, "service_unavailable", "The audit chain is unavailable.")
 
 
 @app.get("/tools")
@@ -211,21 +234,34 @@ async def run_tool(
     agent_id: str | None = Header(default=None, alias="X-Agent-ID"),
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
 ):
+    request_details = {
+        "request_id": request.state.request_id, "agent_id": agent_id, "tool_name": tool_name, "input": None,
+    }
     if not (agent_id or "").strip() or not (idempotency_key or "").strip():
-        return error_response(
-            400, "invalid_request", "X-Agent-ID and Idempotency-Key are required."
+        return await deny_call(
+            request_details, error_response(400, "invalid_request", "X-Agent-ID and Idempotency-Key are required.")
         )
     try:
         tool_input = await request.json()
         canonical_input = json.dumps(tool_input, sort_keys=True, separators=(",", ":"), allow_nan=False)
     except ValueError:
-        return error_response(400, "invalid_request", "The body must contain valid JSON.")
+        return await deny_call(
+            request_details, error_response(400, "invalid_request", "The body must contain valid JSON.")
+        )
+    request_details["input"] = audit.sanitized_input(tool_input)
     claim = await run_in_threadpool(
         claim_call, agent_id, idempotency_key, tool_name, tool_input, canonical_input
     )
-    if isinstance(claim, Response):
-        return claim
-    if claim.dispatch_url is None:
+    if isinstance(claim, CallDenial):
+        return await deny_call(request_details, claim.response, claim.operation_id)
+    if isinstance(claim, CallReplay):
+        failure = await log_request_event({
+            **request_details, "type": "request_replayed", "operation_id": claim.operation_id,
+        })
+        if failure is not None:
+            return failure
+        if claim.response is not None:
+            return claim.response
         return await wait_for_result(claim.operation_id)
     try:
         response = await dispatch(request.app.state.tool_client, claim, tool_name, tool_input)
@@ -235,6 +271,25 @@ async def run_tool(
         return error_response(503, "service_unavailable", "The gateway could not persist the tool call.")
     finally:
         claim.connection.close()
+
+
+async def log_request_event(event):
+    try:
+        await run_in_threadpool(audit.append_request_event, event)
+    except psycopg.Error:
+        return error_response(503, "service_unavailable", "The gateway could not persist the audit event.")
+    return None
+
+
+async def deny_call(request_details, response, operation_id=None):
+    failure = await log_request_event({
+        **request_details,
+        "type": "request_denied",
+        "operation_id": operation_id,
+        "http_status": response.status_code,
+        "reason": json.loads(response.body)["error"]["code"],
+    })
+    return failure if failure is not None else response
 
 
 def claim_call(agent_id: str, key: str, tool_name: str, tool_input: Any, canonical_input: str):
@@ -247,11 +302,11 @@ def claim_call(agent_id: str, key: str, tool_name: str, tool_input: Any, canonic
                 "SELECT url, input_schema FROM tools WHERE name = %s", (tool_name,)
             ).fetchone()
             if tool is None:
-                return error_response(404, "tool_not_found", "The requested tool is not registered.")
+                return CallDenial(error_response(404, "tool_not_found", "The requested tool is not registered."))
 
             invalid_input = validate_input(tool["input_schema"], tool_input)
             if invalid_input is not None:
-                return invalid_input
+                return CallDenial(invalid_input)
 
             permission = connection.execute(
                 """
@@ -261,14 +316,15 @@ def claim_call(agent_id: str, key: str, tool_name: str, tool_input: Any, canonic
                 (agent_id, tool_name),
             ).fetchone()
             if permission is None:
-                return error_response(403, "forbidden", "The agent may not call this tool.")
+                return CallDenial(error_response(403, "forbidden", "The agent may not call this tool."))
 
             operation_id = f"op_{uuid4().hex}"
             created = connection.execute(
                 """
                 INSERT INTO tool_calls
-                    (agent_id, idempotency_key, tool_name, canonical_input, operation_id, dispatch_url, attempt_count)
-                VALUES (%s, %s, %s, %s, %s, %s, 0)
+                    (agent_id, idempotency_key, tool_name, canonical_input, operation_id,
+                     dispatch_url, attempt_count, admitted_at)
+                VALUES (%s, %s, %s, %s, %s, %s, 0, clock_timestamp())
                 ON CONFLICT (agent_id, idempotency_key) DO NOTHING
                 RETURNING operation_id
                 """,
@@ -283,23 +339,24 @@ def claim_call(agent_id: str, key: str, tool_name: str, tool_input: Any, canonic
                     (agent_id, key),
                 ).fetchone()
                 if saved["tool_name"] != tool_name or saved["canonical_input"] != canonical_input:
-                    return error_response(
-                        409, "idempotency_conflict", "This idempotency key belongs to a different call."
+                    return CallDenial(
+                        error_response(409, "idempotency_conflict", "This idempotency key belongs to a different call."),
+                        saved["operation_id"],
                     )
                 if saved["response_status"] is not None:
-                    return stored_response(saved)
-                return CallClaim(saved["operation_id"])
+                    return CallReplay(saved["operation_id"], stored_response(saved))
+                return CallReplay(saved["operation_id"])
 
             denial = check_admission(connection, agent_id, tool_name)
             if denial is not None:
                 connection.execute("DELETE FROM tool_calls WHERE operation_id = %s", (operation_id,))
-                return denial
+                return CallDenial(denial)
             # Hold ownership across the admission commit and all outbound attempts.
             connection.execute("SELECT pg_advisory_lock(hashtextextended(%s, 0))", (operation_id,))
         owned = True
         return CallClaim(operation_id, tool["url"], connection)
     except psycopg.Error:
-        return error_response(503, "service_unavailable", "The gateway could not check admission.")
+        return CallDenial(error_response(503, "service_unavailable", "The gateway could not check admission."))
     finally:
         if connection is not None and not owned:
             connection.close()
@@ -336,11 +393,29 @@ async def wait_for_result(operation_id):
 
 
 def store_result(claim, response):
+    outcome = json.loads(response.body)
     with claim.connection.transaction():
-        claim.connection.execute(
-            "UPDATE tool_calls SET response_status = %s, response_body = %s WHERE operation_id = %s",
+        saved = claim.connection.execute(
+            """
+            UPDATE tool_calls SET response_status = %s, response_body = %s
+            WHERE operation_id = %s AND response_status IS NULL
+            RETURNING agent_id, tool_name, canonical_input, attempt_count, admitted_at
+            """,
             (response.status_code, response.body, claim.operation_id),
-        )
+        ).fetchone()
+        if saved is not None:
+            audit.append_event(claim.connection, {
+                "type": "operation_terminal",
+                "operation_id": claim.operation_id,
+                "agent_id": saved["agent_id"],
+                "tool_name": saved["tool_name"],
+                "input": audit.sanitized_input(json.loads(saved["canonical_input"])),
+                "status": outcome["status"],
+                "http_status": response.status_code,
+                "reason": outcome.get("error", {}).get("code"),
+                "admitted_at": saved["admitted_at"].isoformat() if saved["admitted_at"] is not None else None,
+                "attempt_count": saved["attempt_count"],
+            })
 
 
 def record_attempt(claim):

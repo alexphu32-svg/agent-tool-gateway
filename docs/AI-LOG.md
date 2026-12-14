@@ -242,6 +242,30 @@ The new integration test used an HTTP tool that applies every request. It killed
 
 ---
 
+## Entry 20
+
+**What I asked for**
+
+Implement a Postgres audit hash chain and `GET /audit/verify`. Serialize appends, commit terminal results with their audit events, and log denials and replays separately with sanitized input. Test concurrent writes and direct SQL tampering, then run the full Compose suite.
+
+**What we checked**
+
+All 25 Compose tests passed. Concurrent terminal and denial writes produced one verifiable chain. A direct SQL edit reported `hash_mismatch`, and a middle-row deletion reported `missing_record` at the missing sequence. An injected audit insert failure rolled back the terminal result. Startup then recovered the operation and committed one terminal event without a second execution. Separate denial and replay events carried request IDs, and the audit input summaries omitted field names, values, and idempotency keys.
+
+---
+
+## Entry 21
+
+**What I asked for**
+
+Check the terminal audit fields against Feature 6, verify exactly one terminal event for a crash-recovered call, then run the suite and commit the audit changes.
+
+**What we checked**
+
+The audit tests verify the caller, tool, sanitized input, outcome, timezone-aware admission and terminal timestamps, and execution attempt count. The replay-safe crash test found zero terminal events before the crash and exactly one after recovery and a client replay. The crash test for a tool without replay guarantees also found exactly one terminal event, with `failed`, HTTP `502`, and `outcome_unknown`. Both events recorded one execution attempt. All 25 Compose tests passed.
+
+---
+
 ## Decisions I made myself
 
 - I chose one stable operation ID per accepted call and reuse it across retries and restarts. Each stub commits the simulated action and its result in one transaction. A repeat request with the same operation ID returns the stored result without repeating the action. If a tool lacks that guarantee and an interruption leaves the outcome ambiguous, the call ends in `failed` with `outcome_unknown`. The gateway never automatically replays that call.
