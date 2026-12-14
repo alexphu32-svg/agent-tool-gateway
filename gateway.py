@@ -38,6 +38,7 @@ ATTEMPT_DENIALS = {
     "circuit_open": (503, "The tool circuit is open."),
     "tool_not_found": (404, "The requested tool is not registered."),
     "credential_unavailable": (503, "The tool credential is unavailable."),
+    "service_unavailable": (503, "Tool execution controls are temporarily unavailable."),
 }
 logger = getLogger(__name__)
 
@@ -1022,7 +1023,13 @@ async def dispatch(client, claim, tool_name, tool_input):
                 await tool_filters.check_input(tool_input, claim.filters)
             except tool_filters.FilterBlock as block:
                 return blocked_outcome(operation_id, block, ambiguous=ambiguous)
-        reserved = await run_in_threadpool(reserve_attempt, claim, tool_name, first_attempt=attempt == 0)
+        try:
+            reserved = await run_in_threadpool(reserve_attempt, claim, tool_name, first_attempt=attempt == 0)
+        except psycopg.errors.QueryCanceled:
+            request_logs.emit("tool_control_timeout", request_id=claim.request_id, operation_id=operation_id,
+                              tool=tool_name, stage="reserve")
+            blocked = "service_unavailable"
+            break
         if isinstance(reserved, str):
             blocked = reserved
             break
@@ -1074,6 +1081,10 @@ async def dispatch(client, claim, tool_name, tool_input):
                 upstream_latency = request_logs.latency_ms(started)
             try:
                 await run_in_threadpool(tool_control.finish, claim.connection, permit, healthy)
+            except psycopg.errors.QueryCanceled:
+                request_logs.emit("tool_control_timeout", request_id=claim.request_id, operation_id=operation_id,
+                                  tool=tool_name, stage="finish")
+                blocked = "service_unavailable"
             finally:
                 request_logs.emit(
                     "tool_attempt", service="gateway", request_id=claim.request_id, operation_id=operation_id,
@@ -1081,7 +1092,7 @@ async def dispatch(client, claim, tool_name, tool_input):
                     latency_ms=upstream_latency, timed_out=timed_out,
                 )
 
-        if attempt + 1 == settings.tool_max_attempts or (ambiguous and not replay_safe):
+        if blocked is not None or attempt + 1 == settings.tool_max_attempts or (ambiguous and not replay_safe):
             break
         await sleep(delay)
         delay = min(delay * 2, 5)

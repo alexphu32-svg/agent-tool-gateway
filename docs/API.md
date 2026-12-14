@@ -110,6 +110,8 @@ The breaker opens after `TOOL_BREAKER_FAILURE_THRESHOLD` consecutive unhealthy o
 
 Blocked attempts consume zero execution attempts. A cap or breaker rejection after admission is stored under the original key. If an earlier attempt may have committed, the gateway uses a known committed result or stores `outcome_unknown`.
 
+Healthy closed-circuit calls with a zero failure count leave the breaker row untouched. Failure increments and state transitions are conditional on the reservation's generation and are atomic. The half-open probe holds its advisory lease through the transition commit. If an execution-control query times out before dispatch, the gateway stores `503 service_unavailable`. A timeout while recording an outcome releases the advisory slots and preserves a known tool response. The gateway stops retries when it cannot persist a breaker update.
+
 ### Submit and poll a background call
 
 ```http

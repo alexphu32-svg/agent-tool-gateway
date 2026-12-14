@@ -516,6 +516,99 @@ Gateway memory started at 54.77 MiB, peaked at 79.52 MiB, and finished at 62.96 
 
 ---
 
+## Entry 40
+
+**What I asked for**
+
+Run a short fixed-rate ramp at 5, 10, 20, 50, and 100 calls/sec. Time each request from ingress through terminal audit commit, measure audit-head lock wait in Postgres, and trace several slow successes.
+
+**Method**
+
+An open-loop driver sent five consecutive 15-second steps to the fast replay-safe stub, with unique keys, 2,400 seeded agents, the normal quota, and the configured checks enabled. I added phase timers in a temporary copy of commit `3314990` used by a fresh isolated Compose project. Registry and admission timings include worker scheduling. Dispatch includes slot reservation, the upstream attempt, slot release and breaker bookkeeping, and any retry backoff. Terminal timing includes scheduling and the transaction that stores the result and appends the audit event. The commit column measures the transaction commit round trip within the terminal phase.
+
+Postgres logged actual lock acquisition waits at a 1 ms reporting threshold. I matched audit-head lock events to the terminal request using the retained backend PID and transaction ID. A request without a logged lock wait has no measured wait at that threshold. The audit-head query round trip is available separately in the request traces.
+
+**Results**
+
+All 2,775 requests were written within their scheduled steps, and every response matched a gateway log. All errors were HTTP 503. The two throughput columns show successes among requests issued in the step divided by 15 seconds, and successful responses actually received inside that step, respectively. Responses can cross a step boundary.
+
+| Offered calls/sec | Sent | Successful | Success/sec by cohort | Success/sec during step | Errors |
+| ---: | ---: | ---: | ---: | ---: | --- |
+| 5 | 75 | 75 | 5.00 | 5.00 | 0 |
+| 10 | 150 | 150 | 10.00 | 10.00 | 0 |
+| 20 | 300 | 153 | 10.20 | 7.87 | 74 `gateway_busy`, 67 `service_unavailable`, 6 `tool_busy` |
+| 50 | 750 | 116 | 7.73 | 7.27 | 578 `gateway_busy`, 53 `service_unavailable`, 3 `tool_busy` |
+| 100 | 1,500 | 125 | 8.33 | 7.87 | 1,352 `gateway_busy`, 23 `service_unavailable` |
+
+Successful request phase p95 in milliseconds. The terminal phase includes commit. These percentiles were computed independently.
+
+| Offered calls/sec | Gateway total | Ingress | Registry | Admission | Reserve slot | HTTP attempt | Finish attempt | Backoff | Terminal | Commit |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 5 | 84.98 | 0.02 | 5.98 | 16.37 | 12.19 | 20.54 | 9.29 | 0 | 11.99 | 3.65 |
+| 10 | 83.92 | 0.02 | 6.15 | 15.68 | 12.39 | 22.23 | 9.44 | 0 | 12.05 | 3.26 |
+| 20 | 5,830.36 | 1,991.36 | 109.10 | 274.85 | 1,973.28 | 74.65 | 1,927.53 | 0 | 181.79 | 24.50 |
+| 50 | 6,012.98 | 2,002.04 | 144.66 | 280.80 | 2,073.81 | 228.07 | 1,925.27 | 0 | 219.95 | 24.78 |
+| 100 | 6,198.38 | 2,019.71 | 193.76 | 293.10 | 1,986.57 | 318.42 | 1,880.85 | 0 | 245.02 | 23.83 |
+
+No measured audit-head waits were logged at 5 or 10 calls/sec. At 20, 50, and 100 calls/sec, 34, 28, and 39 successful requests had recorded audit waits. The p95 of summed, directly logged lock waits among those requests was 56.13, 91.96, and 103.89 ms respectively. All 619 successes used one tool attempt and no backoff.
+
+Errors began at the 20 calls/sec step. Postgres logged 78 statement timeouts on the circuit query used for slot reservation and 65 on the circuit query used to finish an attempt. These counts match the 143 `service_unavailable` responses and 143 admitted rows still without terminal results at the end of the capture. The audit chain itself verified as `ok`.
+
+**Slow successful traces**
+
+| Offered calls/sec | Request ID | Gateway total | Ingress | Registry / admission | Slot reserve / finish | HTTP attempt | Terminal / commit | Direct audit wait |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 20 | `a5afd4a6a1e141e0a008346cff317cf1` | 6,289.13 ms | 1,984.76 ms | 41.96 / 132.47 ms | 1,973.28 / 2,040.86 ms | 29.37 ms | 67.41 / 12.18 ms | No log at 1 ms |
+| 50 | `50325f469bc44cb7bbc30c839f5e88b0` | 6,846.37 ms | 1,969.68 ms | 149.31 / 240.88 ms | 2,238.16 / 1,925.27 ms | 57.25 ms | 155.90 / 28.18 ms | No log at 1 ms |
+| 100 | `2656e16570b24282936446c4d1d2925a` | 6,880.76 ms | 1,945.33 ms | 145.68 / 233.53 ms | 1,986.84 / 2,009.86 ms | 333.02 ms | 65.04 / 3.74 ms | No log at 1 ms |
+| 50 | `e3fdbff15ef447f1bf7dea7622334a13` | 3,127.67 ms | 1,993.95 ms | 15.61 / 70.99 ms | 265.84 / 441.85 ms | 40.42 ms | 243.60 / 5.78 ms | 120.06 ms |
+
+All four requests used one attempt with no backoff. For the first three traces, Postgres logged seconds of circuit lock waits during dispatch on their retained backend sessions. The fourth trace had three directly measured audit-head waits totaling 120.06 ms within a 243.60 ms terminal phase. The isolated Compose project and its Postgres volume were removed after verification.
+
+---
+
+## Entry 41
+
+**What I asked for**
+
+Remove the exclusive breaker-row lock from healthy closed-circuit calls, preserve atomic failure updates and one half-open probe, and test recovery after a breaker-query timeout. Run the full suite and repeat the five-step load ramp.
+
+**Implementation and tests**
+
+The gateway reads breaker state without a row lock and rechecks it after reserving the advisory slot. A healthy completion with zero recorded failures skips the row update. Failure increments and transitions use generation-guarded atomic SQL updates. The half-open probe keeps its advisory lock until the transition commits.
+
+A statement timeout before dispatch stores a terminal `503 service_unavailable` with zero attempts when there was no earlier attempt. A timeout while updating the breaker after dispatch releases the execution slot and preserves a known tool result. The tests forced both timeout cases, replayed the stored outcomes, and verified that a fresh call could use the slot. A separate test held an exclusive row lock while a normal healthy call completed. All 54 Compose tests passed in 160.486 seconds.
+
+**Load ramp**
+
+I repeated Entry 40's five consecutive 15-second steps in fresh isolated Compose. The run used the same driver, fast replay-safe stub, 2,400 seeded agents, normal quota, per-request phase tracing, and Postgres lock logging at the 1 ms threshold. All 2,775 unique requests were written within their steps and matched a gateway log. Throughput counts settled successes for each group of requests issued during a step, divided by 15 seconds.
+
+| Offered calls/sec | Sent | Previous successes | Rerun successes | Rerun success/sec | Rerun errors | Gateway p95 before → after |
+| ---: | ---: | ---: | ---: | ---: | --- | ---: |
+| 5 | 75 | 75 | 75 | 5.00 | 0 | 84.98 → 76.53 ms |
+| 10 | 150 | 150 | 150 | 10.00 | 0 | 83.92 → 72.85 ms |
+| 20 | 300 | 153 | 207 | 13.80 | 93 `gateway_busy` | 5,830.36 → 5,332.43 ms |
+| 50 | 750 | 116 | 151 | 10.07 | 599 `gateway_busy` | 6,012.98 → 5,509.59 ms |
+| 100 | 1,500 | 125 | 158 | 10.53 | 1,342 `gateway_busy` | 6,198.38 → 5,638.17 ms |
+
+At 100 calls/sec, p95 slot reservation and attempt finish dropped from 1,986.57 and 1,880.85 ms to 442.71 and 305.80 ms. Ingress p95 was 2,064.36 ms and upstream HTTP p95 was 1,724.87 ms. Terminal p95 was 342.30 ms, including a commit phase whose own p95 was 26.85 ms. For the 46 successful requests at that rate with logged audit-head waits, directly measured per-request lock-wait p95 was 67.67 ms. Five successful calls across the whole ramp needed a second attempt. The p95 backoff remained zero at every step.
+
+The rerun completed 741 calls compared with 619 in Entry 40. All 2,034 errors were ingress 503s. Postgres logged zero statement timeouts compared with 143 previously, and two lock acquisitions while updating breaker state. The database recorded 741 terminal successes and zero unfinished benchmark operations. The audit chain verified as `ok`. I removed the isolated test and benchmark projects and their Postgres volumes.
+
+---
+
+## Entry 42
+
+**What I asked for**
+
+Commit the breaker change, timeout regression tests, and ramp results on `perf/bound-gateway-overload`. Keep `main` unchanged.
+
+**What we checked**
+
+The commit includes the 54-test Compose result and both short-ramp measurements for comparison. After removing the healthy-path breaker row lock, the rerun completed 741 of 2,775 calls with zero Postgres statement timeouts and zero unfinished operations. The remaining 2,034 calls received ingress 503s. The audit chain verified after the ramp.
+
+---
+
 ## Decisions I made myself
 
 - I chose one stable operation ID per accepted call and reuse it across retries and restarts. Each stub commits the simulated action and its result in one transaction. A repeat request with the same operation ID returns the stored result without repeating the action. If a tool lacks that guarantee and an interruption leaves the outcome ambiguous, the call ends in `failed` with `outcome_unknown`. The gateway never automatically replays that call.

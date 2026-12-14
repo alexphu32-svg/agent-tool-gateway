@@ -1,8 +1,10 @@
+import json
 import socket
 import unittest
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from itertools import islice
 from signal import SIGKILL
+from tempfile import TemporaryFile
 from time import monotonic, sleep
 from uuid import uuid4
 
@@ -19,6 +21,7 @@ from test_tool_calls import (
     set_stub_hold,
     stub_script_request,
     successful_response,
+    terminal_audit_events,
 )
 
 
@@ -215,3 +218,52 @@ class ToolControlTest(unittest.TestCase):
                 finally:
                     set_stub_hold(held, "DELETE")
                 self.assertEqual(holder.result()[0], 200)
+
+    def test_healthy_closed_call_finishes_while_breaker_row_is_locked(self):
+        tool, agent = self.register_tool(1)
+        before = request_count()
+        with connect_db() as connection:
+            connection.execute("INSERT INTO tool_circuits (tool_name) VALUES (%s)", (tool,))
+        with connect_db() as locker:
+            locker.execute("SELECT 1 FROM tool_circuits WHERE tool_name = %s FOR UPDATE", (tool,))
+            status, _, result = request_json(demo_call({"reference": "healthy"}, agent, tool=tool))
+            self.assertEqual(status, 200)
+            self.assertEqual(terminal_audit_events(result["operation_id"])[0]["attempt_count"], 1)
+        self.assertEqual(request_count(), before + 1)
+        self.assertEqual(circuit_state(tool), {"failures": 0, "opened_until": None})
+
+    def test_breaker_query_timeouts_settle_calls_and_release_the_slot(self):
+        tool, agent = self.register_tool(1)
+        with connect_db() as connection:
+            connection.execute("INSERT INTO tool_circuits (tool_name, failures) VALUES (%s, 1)", (tool,))
+        with TemporaryFile(mode="w+", encoding="utf-8") as logs:
+            with running_gateway(gateway_port(), stdout=logs, DB_POOL_MAX_CONNECTIONS="1") as (url, _):
+                before = request_count()
+                denied_request = demo_call({"reference": "before-dispatch"}, agent, url, tool=tool)
+                with connect_db() as locker:
+                    locker.execute("LOCK TABLE tool_circuits IN ACCESS EXCLUSIVE MODE")
+                    denied = request_json(denied_request)
+                    self.assert_denied(denied, "service_unavailable")
+                self.assertEqual(request_count(), before)
+                self.assertEqual(request_json(denied_request)[2], denied[2])
+                self.assertEqual(terminal_audit_events(denied[2]["operation_id"])[0]["attempt_count"], 0)
+
+                completed_request = demo_call({"reference": "after-dispatch"}, agent, url, tool=tool)
+                with connect_db() as locker:
+                    locker.execute("SELECT 1 FROM tool_circuits WHERE tool_name = %s FOR UPDATE", (tool,))
+                    status, _, completed = request_json(completed_request)
+                    self.assertEqual(status, 200)
+                    self.assertEqual(completed["result"]["status"], "applied")
+                self.assertEqual(request_count(), before + 1)
+                self.assertEqual(request_json(completed_request)[2], completed)
+                self.assertEqual(terminal_audit_events(completed["operation_id"])[0]["attempt_count"], 1)
+                self.assertEqual(circuit_state(tool)["failures"], 1)
+
+                self.assertEqual(request_json(demo_call({"reference": "recovered"}, agent, url, tool=tool))[0], 200)
+                self.assertEqual(request_count(), before + 2)
+                self.assertEqual(circuit_state(tool), {"failures": 0, "opened_until": None})
+            logs.seek(0)
+            events = [json.loads(line) for line in logs if line.startswith('{"event":"tool_control_timeout"')]
+        self.assertEqual([(event["stage"], event["operation_id"]) for event in events], [
+            ("reserve", denied[2]["operation_id"]), ("finish", completed["operation_id"]),
+        ])
