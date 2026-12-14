@@ -3,10 +3,12 @@ from base64 import b64decode, urlsafe_b64encode
 from binascii import Error as Base64Error
 from datetime import UTC, datetime
 from hashlib import sha256
+from time import monotonic
 
 from psycopg.types.json import Jsonb
 
 from database import connect_db
+from request_logs import record_timing
 
 
 GENESIS_HASH = "0" * 64
@@ -79,9 +81,13 @@ def event_digest(sequence, previous_hash, event):
 
 
 def append_event(connection, event):
-    head = connection.execute(
-        "SELECT sequence, event_hash FROM audit_head WHERE singleton FOR UPDATE"
-    ).fetchone()
+    started = monotonic()
+    try:
+        head = connection.execute(
+            "SELECT sequence, event_hash FROM audit_head WHERE singleton FOR UPDATE"
+        ).fetchone()
+    finally:
+        record_timing("audit_head_acquire_ms", started)
     sequence = head["sequence"] + 1
     previous_hash = head["event_hash"]
     event = {**event, "occurred_at": datetime.now(UTC).isoformat()}

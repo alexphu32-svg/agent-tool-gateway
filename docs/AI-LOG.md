@@ -490,6 +490,32 @@ The handoff is from the local `main` branch. It includes the tested credential c
 
 ---
 
+## Entry 39
+
+**What I asked for**
+
+Reproduce the overload with a short rate ramp on a separate branch. Measure the gateway queue, Postgres connection acquisition, and audit-head lock wait. Bound ingress and database connections while preserving advisory locks, run all 52 tests, and repeat the five-minute benchmark with all checks enabled.
+
+**Method**
+
+On `perf/bound-gateway-overload`, I ran five eight-second steps at 25, 75, 150, 200, and 300 calls/sec in an isolated Compose project. The gateway logs recorded per-request cumulative thread-pool waiting and connection acquisition. Separately, PostgreSQL logged lock waits of at least 5 ms, which I matched to the audit-head query. Its acquisition query time in the gateway includes the network round trip.
+
+The gateway now caps active and waiting requests and returns `503 gateway_busy` at the ingress boundary. The gateway and stub use bounded per-process Postgres pools. Each operation or delivery retains its session while it owns advisory locks. Reset clears session locks before reuse, and a process crash still closes its sessions.
+
+The initial 750 ms ingress deadline shed 14 requests in the existing 50-call quota burst. I set the default to two seconds and kept the queue capped at 64 requests. The overload test uses a shorter configured deadline to exercise shedding and verifies that a returned single-session lease releases its operation lock.
+
+All 52 Compose tests passed in 151.372 seconds on the final configuration, including crash recovery, replay, the quota burst, ingress expiry, and advisory-lock cleanup.
+
+**Results**
+
+The baseline ramp produced 14 successes, 104 HTTP 503 responses, and 5,882 client timeouts. The p95 cumulative worker queue was 46,111.35 ms and p95 connection acquisition was 111.95 ms across 855 logged requests. The audit-head acquisition query p95 was 180.88 ms. The p95 lock wait among 47 acquisitions logged by Postgres at the 5 ms threshold was 108.17 ms. Postgres logged 3,935 connection rejections.
+
+The five-minute rerun wrote all 60,000 requests on schedule. There were 2,600 successful responses during the window (8.67/sec), 54 more during drain, 57,323 ingress rejections, 21 tool-capacity rejections, two transport errors, and zero client timeouts. Gateway-added p95 was 5,692.70 ms for the 2,518 successful calls paired with a single stub attempt. Cumulative worker queue and connection acquisition p95 fell to 904.70 ms and 0.165 ms. Observed ingress p95 was 2,155.48 ms. Audit-head acquisition query p95 was 29.60 ms, and the actual p95 wait among 471 logged Postgres acquisitions was 48.93 ms.
+
+Gateway memory started at 54.77 MiB, peaked at 79.52 MiB, and finished at 62.96 MiB. Postgres reached 39 sampled clients and logged no connection-limit rejections. Post-load audit verification returned `ok`, and the database contained 2,675 terminal results for admitted benchmark calls. Feature 13 remains measured, with targets unmet. I removed the isolated ramp, suite, and benchmark Compose projects and volumes.
+
+---
+
 ## Decisions I made myself
 
 - I chose one stable operation ID per accepted call and reuse it across retries and restarts. Each stub commits the simulated action and its result in one transaction. A repeat request with the same operation ID returns the stored result without repeating the action. If a tool lacks that guarantee and an interruption leaves the outcome ambiguous, the call ends in `failed` with `outcome_unknown`. The gateway never automatically replays that call.

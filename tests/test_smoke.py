@@ -92,4 +92,8 @@ class ComposeSmokeTest(unittest.TestCase):
         self.assertGreaterEqual(attempt["latency_ms"], 20)
         self.assertEqual((request["event"], request["tool"], request["status"]), ("http_request", "slow", 200))
         self.assertGreaterEqual(request["latency_ms"], attempt["latency_ms"])
+        self.assertGreater(request["worker_queue_ms_count"], 0)
+        self.assertGreater(request["db_acquire_ms_count"], 0)
+        self.assertEqual(request["audit_head_acquire_ms_count"], 1)
+        self.assertGreaterEqual(request["ingress_queue_ms"], 0)
         self.assertNotIn(reference, json.dumps(records))

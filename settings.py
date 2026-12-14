@@ -11,6 +11,11 @@ class Settings:
     postgres_user: str = getenv("POSTGRES_USER", "gateway")
     postgres_password: str = getenv("POSTGRES_PASSWORD", "gateway-dev")
     db_connect_timeout_seconds: int = int(getenv("DB_CONNECT_TIMEOUT_SECONDS", "2"))
+    db_pool_max_connections: int = int(getenv("DB_POOL_MAX_CONNECTIONS", "40"))
+    db_acquire_timeout_seconds: float = float(getenv("DB_ACQUIRE_TIMEOUT_SECONDS", "0.5"))
+    gateway_max_in_flight: int = int(getenv("GATEWAY_MAX_IN_FLIGHT", "32"))
+    gateway_max_queued: int = int(getenv("GATEWAY_MAX_QUEUED", "64"))
+    gateway_queue_timeout_seconds: float = float(getenv("GATEWAY_QUEUE_TIMEOUT_SECONDS", "2"))
     stub_url: str = getenv("STUB_URL", "http://stub:8000")
     tool_timeout_seconds: float = float(getenv("TOOL_TIMEOUT_SECONDS", "2"))
     tool_max_attempts: int = int(getenv("TOOL_MAX_ATTEMPTS", "3"))
@@ -27,6 +32,12 @@ class Settings:
 
 
 settings = Settings()
+if settings.db_pool_max_connections < 1 or settings.gateway_max_in_flight < 1 or settings.gateway_max_queued < 0:
+    raise ValueError("Database and ingress limits must allow active work and a nonnegative ingress queue.")
+if any(not isfinite(delay) or delay <= 0 for delay in (
+    settings.db_acquire_timeout_seconds, settings.gateway_queue_timeout_seconds,
+)):
+    raise ValueError("Database acquisition and ingress queue deadlines must be finite and positive.")
 if not isfinite(settings.tool_timeout_seconds) or settings.tool_timeout_seconds <= 0:
     raise ValueError("TOOL_TIMEOUT_SECONDS must be finite and greater than zero.")
 if settings.tool_max_attempts < 1:

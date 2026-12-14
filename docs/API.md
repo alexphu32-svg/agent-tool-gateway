@@ -96,13 +96,15 @@ A pre-admission denial has no operation ID. A terminal failure of an accepted ca
 | 413 | `input_too_large` | Input exceeds the byte or nesting limit when that filter is enabled. |
 | 422 | `schema_invalid`, `tool_rejected` | Input fails its schema, with the offending field in `error.field`, or the tool returns a permanent 4xx and the accepted call fails without a retry. |
 | 429 | `rate_limited` | An agent/tool pair already admitted ten new calls in the past 60 seconds. |
-| 503 | `tool_busy`, `circuit_open`, `credential_unavailable`, `service_unavailable` | All execution slots are in use, the circuit is cooling down or probing, the required credential cannot be decrypted before sending, or the gateway cannot complete admission. |
+| 503 | `gateway_busy`, `tool_busy`, `circuit_open`, `credential_unavailable`, `service_unavailable` | The gateway ingress queue is full or timed out, the tool has no free execution slot, the circuit is cooling down or probing, the required credential cannot be decrypted, or the gateway cannot complete admission. |
 | 502 | `retries_exhausted`, `outcome_unknown`, `output_blocked` | The retry budget ends after a confirmed non-timeout failure, an attempt may have applied an effect that the gateway could not verify, or an output check blocks the result. |
 | 504 | `tool_timeout` | The attempt budget ends on a timeout and the gateway knows no request applied an effect. |
 
 Every execution attempt has a deadline and uses the same operation ID. The delay before the first retry is `TOOL_RETRY_BASE_SECONDS` and doubles on each retry up to five seconds. `TOOL_MAX_ATTEMPTS` includes the initial attempt. The gateway retries failures before a connection is established and retries ambiguous failures only for the configured stub at `STUB_URL/invoke`. Tool `4xx` ends execution attempts immediately. `outcome_unknown` means an effect may exist. A new key creates a separate operation.
 
-Every execution attempt, including retries and recovery resends, acquires a slot for its tool. The gateway returns `503 tool_busy` at capacity to avoid queueing behind slow calls. The default cap is `TOOL_CONCURRENCY_LIMIT` (20). Postgres releases a gateway's slots when its session ends. The read-only result lookup uses no execution slot.
+HTTP ingress allows 32 active requests and 64 waiting requests per gateway process by default. Set `GATEWAY_MAX_IN_FLIGHT`, `GATEWAY_MAX_QUEUED`, and `GATEWAY_QUEUE_TIMEOUT_SECONDS` to configure it. The default queue deadline is two seconds. A `503 gateway_busy` is logged before database admission, so it creates no call record, audit row, or tool request.
+
+Every execution attempt, including retries and recovery resends, acquires a slot for its tool. The gateway returns `503 tool_busy` at tool capacity. The default cap is `TOOL_CONCURRENCY_LIMIT` (20). An operation or webhook delivery holds its database lease for its full advisory-lock lifetime. Returning a lease clears its session locks before reuse. A crashed process loses the connections and Postgres releases their locks. The read-only result lookup uses no execution slot.
 
 The breaker opens after `TOOL_BREAKER_FAILURE_THRESHOLD` consecutive unhealthy outcomes (10 by default) and waits `TOOL_BREAKER_COOLDOWN_SECONDS` (10 seconds by default). Transport failures, timeouts, tool `5xx`, and unusable responses count as unhealthy. A usable success or tool `4xx` resets the failure count. After cooldown, one execution attempt probes the tool across all gateway instances. A healthy probe closes the circuit, and an unhealthy probe starts a new cooldown. The gateway returns `503 circuit_open` to competing attempts during the probe.
 
@@ -279,6 +281,8 @@ Stub errors use the same `{"error":{"code":"…","message":"…"}}` envelope wit
 ### Request logs
 
 Gateway and stub requests emit JSON `http_request` records with a request ID, route template, HTTP status, and `latency_ms`. The gateway emits a JSON `tool_attempt` record for each outbound execution attempt, including retries. It has the request ID, operation ID, tool name, attempt number, upstream HTTP status when available, timeout flag, and attempt latency in milliseconds. These logs omit request and result bodies, idempotency keys, query strings, and identity headers.
+
+Gateway request latency includes ingress wait. Logs record `ingress_queue_ms` and, for phases that ran, cumulative `worker_queue_ms`, `db_acquire_ms`, and `audit_head_acquire_ms` with counts for those three phases. The audit-head timing includes the lock query round trip. An ingress rejection sets `ingress_rejected`.
 
 ## Changelog
 

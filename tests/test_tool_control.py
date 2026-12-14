@@ -83,6 +83,37 @@ class ToolControlTest(unittest.TestCase):
                 self.assertEqual([future.result()[0] for future in futures if future not in denied], [200] * 5)
             self.assertEqual(request_count(), before + 5)
 
+        with running_gateway(
+            gateway_port(), TOOL_TIMEOUT_SECONDS="30", GATEWAY_MAX_IN_FLIGHT="1",
+            GATEWAY_MAX_QUEUED="1", GATEWAY_QUEUE_TIMEOUT_SECONDS="0.2", DB_POOL_MAX_CONNECTIONS="1",
+            RATE_LIMIT_PER_MINUTE="25",
+        ) as (url, _):
+            before = request_count()
+            set_stub_hold(reference, "PUT")
+            with ThreadPoolExecutor(1) as pool:
+                held = pool.submit(request_json, demo_call({"reference": reference}, agent, url, tool=tool))
+                try:
+                    self.wait_until(lambda: request_count() == before + 1)
+                    blocked = demo_call({"reference": "ingress-timeout"}, agent, url, tool=tool)
+                    self.assert_denied(request_json(blocked), "gateway_busy")
+                    self.assertEqual(request_count(), before + 1)
+                finally:
+                    set_stub_hold(reference, "DELETE")
+                status, _, result = held.result()
+                self.assertEqual(status, 200)
+
+            # With a one-session pool, reusing the session must not retain its operation lock.
+            operation = result["operation_id"]
+            self.assertEqual(request_json(demo_call({"reference": "reused"}, agent, url, tool=tool))[0], 200)
+
+            def lock_released():
+                with connect_db() as connection:
+                    return connection.execute(
+                        "SELECT pg_try_advisory_lock(hashtextextended(%s, 0)) AS released", (operation,),
+                    ).fetchone()["released"]
+
+            self.wait_until(lock_released)
+
     def test_gateway_crash_releases_a_slot_shared_with_other_gateways(self):
         tool, agent = self.register_tool(1)
         reference, key = f"cap-crash-{uuid4().hex}", uuid4().hex

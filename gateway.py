@@ -1,5 +1,5 @@
 import json
-from asyncio import CancelledError, create_task, sleep, timeout
+from asyncio import CancelledError, Semaphore, create_task, sleep, timeout
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -17,7 +17,6 @@ from jsonschema import Draft202012Validator, SchemaError, ValidationError
 from psycopg.types.json import Jsonb
 from referencing import Registry
 from referencing.exceptions import Unresolvable
-from starlette.concurrency import run_in_threadpool
 
 import approvals
 import audit
@@ -26,8 +25,9 @@ import request_logs
 import tool_control
 import tool_credentials
 import tool_filters
-from database import connect_db
+from database import ConnectionLease, connect_db, pooled_connections
 from demo_tools import DEMO_SCHEMA, DEMO_TOOLS
+from request_logs import run_gateway_work as run_in_threadpool
 from settings import settings
 
 
@@ -46,7 +46,7 @@ logger = getLogger(__name__)
 class CallClaim:
     operation_id: str
     dispatch_url: str | None = None
-    connection: psycopg.Connection | None = None
+    connection: psycopg.Connection | ConnectionLease | None = None
     attempts: int | None = 0
     filters: dict | None = None
     request_id: str | None = None
@@ -70,8 +70,7 @@ class FilteredOutcome:
     filter_event: dict
 
 
-@asynccontextmanager
-async def lifespan(app: FastAPI):
+def initialize_gateway():
     with connect_db() as connection:
         connection.execute("""
             CREATE TABLE IF NOT EXISTS tools (
@@ -127,6 +126,17 @@ async def lifespan(app: FastAPI):
         background.initialize(connection)
         tool_credentials.initialize(connection)
         seed_demo_tools(connection)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    async with pooled_connections(), gateway_runtime(app):
+        yield
+
+
+@asynccontextmanager
+async def gateway_runtime(app: FastAPI):
+    await run_in_threadpool(initialize_gateway)
     async with httpx.AsyncClient(timeout=settings.tool_timeout_seconds) as client:
         app.state.tool_client = client
         await run_in_threadpool(expire_due_approvals)
@@ -165,12 +175,61 @@ def seed_demo_tools(connection):
         )
 
 
+class IngressLimit:
+    def __init__(self, app):
+        self.app = app
+        self.slots = Semaphore(settings.gateway_max_in_flight)
+        self.waiting = 0
+
+    async def acquire(self):
+        if not self.slots.locked():
+            await self.slots.acquire()
+            return True
+        if self.waiting >= settings.gateway_max_queued:
+            return False
+        self.waiting += 1
+        try:
+            async with timeout(settings.gateway_queue_timeout_seconds):
+                await self.slots.acquire()
+            return True
+        except TimeoutError:
+            return False
+        finally:
+            self.waiting -= 1
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        started = monotonic()
+        acquired = await self.acquire()
+        scope.setdefault("state", {}).update(
+            ingress_started=started,
+            ingress_queue_ms=request_logs.latency_ms(started),
+            ingress_rejected=not acquired,
+        )
+        if not acquired:
+            async def reject(request):
+                return error_response(503, "gateway_busy", "The gateway is at capacity.")
+
+            response = await request_logs.http_request(Request(scope, receive), reject, "gateway")
+            await response(scope, receive, send)
+            return
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            self.slots.release()
+
+
 app = FastAPI(title="Tool Gateway", lifespan=lifespan)
 
 
 @app.middleware("http")
 async def log_gateway_request(request: Request, call_next):
     return await request_logs.http_request(request, call_next, "gateway")
+
+
+app.add_middleware(IngressLimit)
 
 
 @app.get("/health")

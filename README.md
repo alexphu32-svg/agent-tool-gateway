@@ -86,6 +86,7 @@ See [API.md](docs/API.md#tool-contract) for the tool contract and test controls.
 - Tool credentials are encrypted in Postgres and pinned when execution begins. Configure `TOOL_CREDENTIAL_ENCRYPTION_KEY` and use the seeded `credential-admin-demo` identity for rotation. See [the credential API](docs/API.md#set-or-rotate-a-tool-credential).
 - Postgres keeps the admission window, operation ownership, attempt count, and terminal result durable. The gateway reuses the operation ID across attempts and checks for a committed stub result before resending after a crash. An interrupted tool without replay guarantees can end in `outcome_unknown`.
 - Postgres advisory locks release execution slots on session loss. The gateway rejects excess attempts immediately with `503 tool_busy` and admits one shared breaker probe after cooldown.
+- Each gateway allows 32 active HTTP requests and 64 waiting by default. The queue uses a two-second deadline and returns `503 gateway_busy` if admission fails. Compose caps each gateway and stub database pool at 40 and 16 sessions respectively, with a 0.5-second acquisition deadline. The limits are configurable with `GATEWAY_MAX_IN_FLIGHT`, `GATEWAY_MAX_QUEUED`, `GATEWAY_QUEUE_TIMEOUT_SECONDS`, `GATEWAY_DB_POOL_MAX_CONNECTIONS`, `STUB_DB_POOL_MAX_CONNECTIONS`, and `DB_ACQUIRE_TIMEOUT_SECONDS`. A lease keeps the same Postgres session until the operation or delivery finishes. Pool reset clears advisory locks before reuse.
 - Audit events store input shape and filter decisions. Terminal results and their audit records commit together. The URL guard checks supplied URL values and DNS answers, and tools that fetch URLs remain responsible for their connection and redirect checks.
 
 ## Performance status
@@ -130,6 +131,43 @@ Gateway-added latency is calculated per request by joining the gateway and stub 
 | 321 s, after drain | 2,944.00 | 234.10 | 46.77 |
 
 The first visible bottleneck was a gateway request backlog. Client deadlines began expiring at 15 seconds, and the first gateway HTTP completion appeared about 21 seconds after load started. About 3,000 requests were outstanding by 30 seconds. Postgres first logged a connection-limit rejection at 108.5 seconds and logged 24,945 such rejections through the capture. Gateway memory kept rising, reaching 2,825.22 MiB within the five-minute window. The stack missed the throughput, latency, zero-error, and flat-memory targets.
+
+### Feature 13 overload follow-up
+
+The baseline ramp offered 25, 75, 150, 200, and 300 calls/sec for eight seconds per step in one isolated Compose project. All 6,000 requests were written to sockets. The ramp reproduced overload before the limits were applied. Fourteen calls succeeded, 104 returned HTTP 503, and 5,882 reached the client deadline. Postgres logged 3,935 connection rejections.
+
+| Baseline ramp phase | p95 | Observations |
+| --- | ---: | ---: |
+| Cumulative worker queue per logged request | 46,111.35 ms | 855 |
+| Cumulative Postgres connection acquisition per logged request | 111.95 ms | 855 |
+| Audit-head acquisition query including round trip | 180.88 ms | 99 |
+| Audit-head lock wait from Postgres logs | 108.17 ms | 47 |
+
+The request timings cover captured gateway records, including requests logged during drain. The audit-head lock-wait percentile uses actual Postgres waits logged at a 5 ms threshold, so it describes the contended sample.
+
+After applying the limits, all 52 Compose tests passed. The five-minute rerun used a fresh isolated Compose project and the same fast stub, 2,400 authorized agents, 60,000 unique keys, and all normal checks. The driver wrote all 60,000 requests within the 300-second window.
+
+| Bounded five-minute benchmark | Observed |
+| --- | --- |
+| Successful throughput | 2,600 successes in the five-minute window (8.67/sec), 2,654 after drain |
+| Caller errors | 57,323 `gateway_busy`, 21 `tool_busy`, 2 transport errors, 0 client timeouts |
+| Gateway-added p95 | 5,692.70 ms across 2,518 successful calls matched to a single measured stub attempt |
+| Gateway queue p95 | 2,155.48 ms at ingress across 59,971 logs, 904.70 ms cumulative in the gateway worker pool across 2,673 logs |
+| Postgres acquisition p95 | 0.165 ms cumulative across 2,673 requests, 39 sampled client sessions at peak, 0 connection-limit rejections |
+| Audit-head acquisition p95 | 29.60 ms including round trip across 2,673 requests |
+| Audit-head lock wait p95 | 48.93 ms across 471 acquisitions logged by Postgres at the 5 ms threshold |
+
+| Time relative to load start | Gateway MiB | Postgres MiB | Stub MiB |
+| --- | ---: | ---: | ---: |
+| Before load | 54.77 | 54.02 | 48.20 |
+| 64 s | 62.81 | 139.10 | 49.75 |
+| 121 s | 63.09 | 142.30 | 61.57 |
+| 178 s | 72.39 | 145.40 | 50.31 |
+| 234 s | 76.91 | 148.00 | 61.04 |
+| 291 s | 63.25 | 150.40 | 61.09 |
+| 306 s, after drain | 62.96 | 152.90 | 48.98 |
+
+Gateway memory peaked at 79.52 MiB under load. Ingress handled most failures by returning 503, and timer scheduling under load pushed some observed waits past the configured deadline. The audit chain verified after drain, and all 2,675 admitted operations had terminal results. Feature 13 remains measured with the throughput, latency, and zero-error targets unmet.
 
 ## What I'd do before production
 

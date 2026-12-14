@@ -16,12 +16,11 @@ from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
 import request_logs
-from database import connect_db
+from database import connect_db, pooled_connections
 from demo_tools import DEMO_TOOLS
 
 
-@asynccontextmanager
-async def lifespan(app: FastAPI):
+def initialize_stub():
     with connect_db() as connection:
         connection.execute("""
             CREATE TABLE IF NOT EXISTS stub_operations (
@@ -32,7 +31,13 @@ async def lifespan(app: FastAPI):
                 execution_body jsonb NOT NULL
             )
         """)
-    yield
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    async with pooled_connections():
+        await run_in_threadpool(initialize_stub)
+        yield
 
 
 app = FastAPI(title="Stub Tool", lifespan=lifespan)
