@@ -1,6 +1,6 @@
 # API specification
 
-The first tool-call slice supports `GET /health`, `GET /tools`, `POST /tools/demo/calls`, and stub execution. The gateway seeds `demo` on startup if it does not already exist. The call requires both headers, validates the stored schema, and sends one HTTP request. Policy enforcement, durable idempotency, retries, audit, registration, and recovery lookup remain planned. A stub connection or response failure in this slice returns `502 tool_unavailable`.
+The gateway supports `GET /health`, `GET /tools`, `POST /tools/demo/calls`, and stub execution. On startup, it seeds `demo` and grants `agent-demo` permission to use it. A call requires both headers, passes schema and policy checks, and sends one HTTP request. Durable idempotency, retries, audit, registration, and recovery lookup remain planned. A stub connection or response failure in this slice returns `502 tool_unavailable`.
 
 ## Gateway API
 
@@ -25,7 +25,7 @@ Postgres responding returns `200 {"status":"ok"}`. A failed database check retur
 
 ### Register and list tools
 
-Register a tool by name, execution URL, and JSON Schema for its input. Register and list are local setup endpoints. Seed `agent-demo` with permission for `demo` before running the call example.
+List tools from the Postgres registry. The planned registration endpoint accepts a name, execution URL, and JSON Schema for input. The `demo` tool and its `agent-demo` permission are available after startup.
 
 ```http
 POST /tools HTTP/1.1
@@ -62,7 +62,9 @@ A successful call returns `200`.
 {"operation_id":"op_7f03","status":"succeeded","result":{"reference":"example-123","status":"applied"}}
 ```
 
-For a valid, authorized request, the first accepted call binds the agent's key to the tool, canonical JSON input, and one stable operation ID. JSON object key order and formatting do not change input identity. The same agent reusing the key with a different tool or input gets `409 idempotency_conflict` before dispatch. A matching replay waits for the original terminal result if it is still running, or returns the stored HTTP status and body if it finished. It uses the original admission. Resend the original key and input after a client-side disconnect to retrieve the result.
+After schema validation, agents without a stored permission get `403 forbidden`. The gateway admits up to ten calls per rolling 60 seconds for each agent/tool pair by default. Admissions survive a gateway restart. A `429 rate_limited` response includes `Retry-After` and sends no request to the stub. Until durable idempotency is implemented, each admitted submission counts, even when it repeats an idempotency key.
+
+Planned idempotency behavior: for a valid, authorized request, the first accepted call binds the agent's key to the tool, canonical JSON input, and one stable operation ID. JSON object key order and formatting do not change input identity. The same agent reusing the key with a different tool or input gets `409 idempotency_conflict` before dispatch. A matching replay waits for the original terminal result or returns the stored HTTP status and body if it finished. It uses the original admission. Resend the original key and input after a client-side disconnect to retrieve the result.
 
 A pre-admission denial has no operation ID. A terminal failure of an accepted call carries its operation ID and `status: "failed"`.
 
@@ -143,3 +145,4 @@ Stub errors use the same `{"error":{"code":"…","message":"…"}}` envelope wit
 
 - 2026-12-14 — Initial draft covering synchronous execution, agent-scoped idempotency, HTTP errors, stub execution and recovery lookup, and separate terminal, denial, and replay audit events.
 - 2026-12-14 — Implemented seeded tool listing, input validation, and one HTTP execution attempt for `demo`.
+- 2026-12-14 — Added seeded permissions and a durable rolling quota per agent and tool.

@@ -122,6 +122,30 @@ Rebuilt the Compose stack and ran all three tests. The gateway listed the seeded
 
 ---
 
+## Entry 10
+
+**What I asked for**
+
+Commit the tested tool registry first, leave the brief archives out, and add seeded Postgres permissions plus a rolling quota of ten calls per minute per agent and tool.
+
+**What we checked**
+
+Verified the registry commit excluded the archives and duplicate files. All six Compose tests passed. A forbidden call returned `403` with zero stub requests. A simultaneous burst admitted exactly 10 of 50 calls, returned `429` for the other 40, and produced exactly 10 stub deliveries. Restarting the gateway process preserved the exhausted quota. Aging one admission past 60 seconds opened exactly one slot.
+
+---
+
+## Entry 11
+
+**What I asked for**
+
+Commit the tested policy changes, their tests, and the AI log. Keep unrelated files out.
+
+**What we checked**
+
+Reviewed the staged paths against the tested policy change, including the API and README updates that describe it. Checked that the brief archives, duplicate brief files, and local metadata were excluded.
+
+---
+
 ## Decisions I made myself
 
 - I chose one stable operation ID per accepted call and reuse it across retries and restarts. Each stub commits the simulated action and its result in one transaction. A repeat request with the same operation ID returns the stored result without repeating the action. If a tool lacks that guarantee and an interruption leaves the outcome ambiguous, the call ends in `failed` with `outcome_unknown`. The gateway never automatically replays that call.

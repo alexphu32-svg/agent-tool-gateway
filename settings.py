@@ -17,3 +17,5 @@ class Settings:
 
 
 settings = Settings()
+if settings.rate_limit_per_minute < 1:
+    raise ValueError("RATE_LIMIT_PER_MINUTE must be at least 1.")

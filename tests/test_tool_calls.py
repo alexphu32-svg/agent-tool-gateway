@@ -1,9 +1,18 @@
 import json
+import socket
+import subprocess
+import sys
 import unittest
-from urllib.error import HTTPError
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from threading import Barrier
+from time import monotonic, sleep
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 from uuid import uuid4
 
+from gateway import connect_db
 from settings import settings
 
 
@@ -16,20 +25,75 @@ def request_count():
         return json.load(response)["requests"]
 
 
-def demo_call(tool_input):
+def demo_call(tool_input, agent_id="agent-demo", gateway_url=GATEWAY_URL):
     return Request(
-        f"{GATEWAY_URL}/tools/demo/calls",
+        f"{gateway_url}/tools/demo/calls",
         data=json.dumps(tool_input).encode(),
         headers={
             "Content-Type": "application/json",
-            "X-Agent-ID": "agent-demo",
+            "X-Agent-ID": agent_id,
             "Idempotency-Key": uuid4().hex,
         },
         method="POST",
     )
 
 
+def call_status(request):
+    try:
+        with urlopen(request, timeout=15) as response:
+            return response.status
+    except HTTPError as response:
+        with response:
+            return response.code
+
+
+def remove_test_agent(agent_id):
+    with connect_db() as connection:
+        connection.execute("DELETE FROM tool_admissions WHERE agent_id = %s", (agent_id,))
+        connection.execute("DELETE FROM tool_permissions WHERE agent_id = %s", (agent_id,))
+
+
+@contextmanager
+def running_gateway(port):
+    process = subprocess.Popen(
+        [sys.executable, "-m", "uvicorn", "gateway:app", "--port", str(port), "--log-level", "warning"],
+    )
+    base_url = f"http://127.0.0.1:{port}"
+    try:
+        deadline = monotonic() + 10
+        while monotonic() < deadline and process.poll() is None:
+            try:
+                with urlopen(f"{base_url}/health", timeout=1) as response:
+                    if response.status == 200:
+                        break
+            except HTTPError as response:
+                response.close()
+            except (URLError, TimeoutError):
+                pass
+            sleep(0.05)
+        else:
+            raise RuntimeError("The test gateway did not become ready.")
+        yield base_url
+    finally:
+        process.terminate()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+
+
 class ToolCallTest(unittest.TestCase):
+    def grant_test_permission(self):
+        agent_id = f"test-{uuid4().hex}"
+        with connect_db() as connection:
+            connection.execute(
+                "INSERT INTO tool_permissions (agent_id, tool_name) VALUES (%s, 'demo')",
+                (agent_id,),
+            )
+        self.addCleanup(remove_test_agent, agent_id)
+        return agent_id
+
     def test_seeded_tool_is_listed_and_executes_once(self):
         with urlopen(f"{GATEWAY_URL}/tools", timeout=5) as response:
             self.assertEqual(response.status, 200)
@@ -37,9 +101,15 @@ class ToolCallTest(unittest.TestCase):
         demo = next(tool for tool in tools if tool["name"] == "demo")
         self.assertEqual(demo["url"], f"{settings.stub_url.rstrip('/')}/invoke")
         self.assertIn("reference", demo["input_schema"]["required"])
+        with connect_db() as connection:
+            seeded_permission = connection.execute(
+                "SELECT 1 FROM tool_permissions WHERE agent_id = 'agent-demo' AND tool_name = 'demo'"
+            ).fetchone()
+        self.assertIsNotNone(seeded_permission)
 
+        agent_id = self.grant_test_permission()
         before = request_count()
-        with urlopen(demo_call({"reference": "example-123"}), timeout=5) as response:
+        with urlopen(demo_call({"reference": "example-123"}, agent_id), timeout=5) as response:
             self.assertEqual(response.status, 200)
             self.assertTrue(response.headers["X-Request-ID"])
             body = json.load(response)
@@ -59,3 +129,67 @@ class ToolCallTest(unittest.TestCase):
         self.assertEqual(body["error"]["field"], "/reference")
         self.assertNotIn("operation_id", body)
         self.assertEqual(request_count(), before)
+
+    def test_forbidden_call_sends_zero_stub_requests(self):
+        before = request_count()
+        with self.assertRaises(HTTPError) as denied:
+            urlopen(demo_call({"reference": "denied"}, f"unseeded-{uuid4().hex}"), timeout=5).close()
+        with denied.exception as response:
+            self.assertEqual(response.code, 403)
+            self.assertEqual(json.load(response)["error"]["code"], "forbidden")
+        self.assertEqual(request_count(), before)
+
+    def test_exactly_ten_of_fifty_simultaneous_calls_reach_stub(self):
+        agent_id = self.grant_test_permission()
+        workers = 50
+        start = Barrier(workers)
+
+        def call(index):
+            request = demo_call({"reference": f"burst-{index}"}, agent_id)
+            start.wait(timeout=10)
+            return call_status(request)
+
+        before = request_count()
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            statuses = Counter(pool.map(call, range(workers)))
+        self.assertEqual(statuses, {200: 10, 429: 40})
+        self.assertEqual(request_count(), before + 10)
+
+    def test_quota_survives_gateway_restart_and_reopens_as_a_call_ages_out(self):
+        agent_id = self.grant_test_permission()
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+
+        before = request_count()
+        with running_gateway(port) as gateway_url:
+            for index in range(10):
+                request = demo_call({"reference": f"restart-{index}"}, agent_id, gateway_url)
+                self.assertEqual(call_status(request), 200)
+        self.assertEqual(request_count(), before + 10)
+
+        with running_gateway(port) as gateway_url:
+            request = demo_call({"reference": "after-restart"}, agent_id, gateway_url)
+            with self.assertRaises(HTTPError) as limited:
+                urlopen(request, timeout=5).close()
+            with limited.exception as response:
+                self.assertEqual(response.code, 429)
+                self.assertEqual(json.load(response)["error"]["code"], "rate_limited")
+                self.assertIn(int(response.headers["Retry-After"]), range(1, 61))
+            self.assertEqual(request_count(), before + 10)
+
+            # Move just this test's oldest admission past the window without waiting a minute.
+            with connect_db() as connection:
+                connection.execute(
+                    """
+                    UPDATE tool_admissions SET admitted_at = clock_timestamp() - interval '61 seconds'
+                    WHERE ctid = (
+                        SELECT ctid FROM tool_admissions
+                        WHERE agent_id = %s AND tool_name = 'demo' ORDER BY admitted_at LIMIT 1
+                    )
+                    """,
+                    (agent_id,),
+                )
+            self.assertEqual(call_status(demo_call({"reference": "slot-open"}, agent_id, gateway_url)), 200)
+            self.assertEqual(call_status(demo_call({"reference": "full-again"}, agent_id, gateway_url)), 429)
+            self.assertEqual(request_count(), before + 11)

@@ -1,5 +1,7 @@
 import json
 from contextlib import asynccontextmanager
+from datetime import timedelta
+from math import ceil
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.request import Request as ToolRequest, urlopen
@@ -25,7 +27,7 @@ DEMO_SCHEMA = {
 
 
 def connect_db():
-    return psycopg.connect(
+    connection = psycopg.connect(
         host=settings.postgres_host,
         port=settings.postgres_port,
         dbname=settings.postgres_db,
@@ -35,6 +37,8 @@ def connect_db():
         options="-c statement_timeout=2000",
         row_factory=dict_row,
     )
+    connection.isolation_level = psycopg.IsolationLevel.READ_COMMITTED
+    return connection
 
 
 @asynccontextmanager
@@ -54,6 +58,28 @@ async def lifespan(app: FastAPI):
             """,
             ("demo", f"{settings.stub_url.rstrip('/')}/invoke", Jsonb(DEMO_SCHEMA)),
         )
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS tool_permissions (
+                agent_id text NOT NULL,
+                tool_name text NOT NULL REFERENCES tools (name) ON DELETE CASCADE,
+                PRIMARY KEY (agent_id, tool_name)
+            )
+        """)
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS tool_admissions (
+                agent_id text NOT NULL,
+                tool_name text NOT NULL REFERENCES tools (name) ON DELETE CASCADE,
+                admitted_at timestamptz NOT NULL
+            )
+        """)
+        connection.execute("""
+            CREATE INDEX IF NOT EXISTS tool_admissions_window
+            ON tool_admissions (agent_id, tool_name, admitted_at)
+        """)
+        connection.execute("""
+            INSERT INTO tool_permissions (agent_id, tool_name) VALUES ('agent-demo', 'demo')
+            ON CONFLICT (agent_id, tool_name) DO NOTHING
+        """)
     yield
 
 
@@ -79,14 +105,14 @@ def health():
     return {"status": "ok"}
 
 
-def error_response(status_code, code, message, *, field=None, operation_id=None):
+def error_response(status_code, code, message, *, field=None, operation_id=None, headers=None):
     error = {"code": code, "message": message}
     if field is not None:
         error["field"] = field
     body = {"error": error}
     if operation_id is not None:
         body.update(operation_id=operation_id, status="failed")
-    return JSONResponse(status_code=status_code, content=body)
+    return JSONResponse(status_code=status_code, content=body, headers=headers)
 
 
 @app.get("/tools")
@@ -116,23 +142,34 @@ async def run_tool(
         tool_input = await request.json()
     except ValueError:
         return error_response(400, "invalid_request", "The body must contain valid JSON.")
-    return await run_in_threadpool(execute_call, tool_name, tool_input)
+    return await run_in_threadpool(execute_call, agent_id, tool_name, tool_input)
 
 
-def execute_call(tool_name: str, tool_input: Any):
+def execute_call(agent_id: str, tool_name: str, tool_input: Any):
     try:
         with connect_db() as connection:
             tool = connection.execute(
                 "SELECT url, input_schema FROM tools WHERE name = %s", (tool_name,)
             ).fetchone()
+            if tool is None:
+                return error_response(404, "tool_not_found", "The requested tool is not registered.")
+
+            invalid_input = validate_input(tool["input_schema"], tool_input)
+            if invalid_input is not None:
+                return invalid_input
+
+            denial = check_admission(connection, agent_id, tool_name)
+            if denial is not None:
+                return denial
     except psycopg.Error:
-        return error_response(503, "service_unavailable", "The tool registry is unavailable.")
+        return error_response(503, "service_unavailable", "The gateway could not check admission.")
 
-    if tool is None:
-        return error_response(404, "tool_not_found", "The requested tool is not registered.")
+    return dispatch(tool_name, tool["url"], tool_input)
 
+
+def validate_input(schema, tool_input):
     try:
-        Draft202012Validator(tool["input_schema"]).validate(tool_input)
+        Draft202012Validator(schema).validate(tool_input)
     except ValidationError as exc:
         path = list(exc.absolute_path)
         if exc.validator == "required":
@@ -140,10 +177,56 @@ def execute_call(tool_name: str, tool_input: Any):
         pointer_parts = [str(part).replace("~", "~0").replace("/", "~1") for part in path]
         field = "".join(f"/{part}" for part in pointer_parts)
         return error_response(422, "schema_invalid", exc.message, field=field)
+    return None
 
+
+def check_admission(connection, agent_id, tool_name):
+    pair = (agent_id, tool_name)
+    permission = connection.execute(
+        """
+        SELECT 1 FROM tool_permissions WHERE agent_id = %s AND tool_name = %s
+        FOR UPDATE
+        """,
+        pair,
+    ).fetchone()
+    if permission is None:
+        return error_response(403, "forbidden", "The agent may not call this tool.")
+
+    # Sample time after acquiring the lock, so waiting transactions get the current window.
+    now = connection.execute("SELECT clock_timestamp() AS now").fetchone()["now"]
+    cutoff = now - timedelta(minutes=1)
+    connection.execute(
+        "DELETE FROM tool_admissions WHERE agent_id = %s AND tool_name = %s AND admitted_at <= %s",
+        (*pair, cutoff),
+    )
+    admissions = connection.execute(
+        """
+        SELECT admitted_at
+        FROM tool_admissions WHERE agent_id = %s AND tool_name = %s
+        ORDER BY admitted_at
+        """,
+        pair,
+    ).fetchall()
+    if len(admissions) >= settings.rate_limit_per_minute:
+        next_slot = admissions[len(admissions) - settings.rate_limit_per_minute]["admitted_at"]
+        retry_after = ceil((next_slot - cutoff).total_seconds())
+        return error_response(
+            429,
+            "rate_limited",
+            "The agent has reached this tool's one-minute limit.",
+            headers={"Retry-After": str(retry_after)},
+        )
+    connection.execute(
+        "INSERT INTO tool_admissions (agent_id, tool_name, admitted_at) VALUES (%s, %s, %s)",
+        (*pair, now),
+    )
+    return None
+
+
+def dispatch(tool_name, url, tool_input):
     operation_id = f"op_{uuid4().hex}"
     outbound = ToolRequest(
-        tool["url"],
+        url,
         data=json.dumps({"tool": tool_name, "input": tool_input}, sort_keys=True).encode(),
         headers={"Content-Type": "application/json", "X-Operation-ID": operation_id},
         method="POST",
