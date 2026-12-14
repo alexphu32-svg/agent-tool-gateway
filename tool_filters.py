@@ -13,6 +13,8 @@ from settings import settings
 
 
 BOOLEAN_FILTERS = {"url_guard", "input_injection", "mask_personal_data"}
+MAX_CALL_BODY_BYTES = 64 * 1024
+MAX_CALL_BODY_DEPTH = 32
 URL_TOKEN = re.compile(r"(?:[a-z][a-z0-9+.-]*://|(?<![:\w/])//)[^\s<>\"']+", re.I)
 URL_SCHEME = re.compile(r"^[a-z][a-z0-9+.-]*:\S", re.I)
 NON_WEB_TOKEN = re.compile(r"\b(?:file|data|gopher|ftp|javascript|dict|ldap|smb|mailto|ssh):[^\s<>\"']+", re.I)
@@ -72,21 +74,18 @@ def load_config(config):
         raise FilterBlock("filter_configuration", "filter_error", 403) from error
 
 
-async def read_input(request, policy):
-    limits = policy.get("input_limits")
-    if limits is None:
-        return await request.json()
+async def read_input(request):
     body = bytearray()
     async for chunk in request.stream():
-        if len(body) + len(chunk) > limits["max_bytes"]:
+        if len(body) + len(chunk) > MAX_CALL_BODY_BYTES:
             raise FilterBlock("input_limits", "input_bytes", 413)
         body.extend(chunk)
     try:
         value = json.loads(body)
     except RecursionError as error:
         raise FilterBlock("input_limits", "input_depth", 413) from error
-    check_depth(value, limits["max_depth"])
-    return value
+    check_depth(value, MAX_CALL_BODY_DEPTH)
+    return value, len(body)
 
 
 def check_depth(value, limit):
@@ -98,6 +97,14 @@ def check_depth(value, limit):
                 raise FilterBlock("input_limits", "input_depth", 413)
             children = item.values() if isinstance(item, dict) else item
             pending.extend((child, depth + 1) for child in children)
+
+
+def check_input_limits(value, size, policy):
+    limits = policy.get("input_limits")
+    if limits is not None:
+        if size > limits["max_bytes"]:
+            raise FilterBlock("input_limits", "input_bytes", 413)
+        check_depth(value, limits["max_depth"])
 
 
 def check_saved_input(value, policy):

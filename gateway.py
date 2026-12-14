@@ -436,23 +436,32 @@ async def run_tool(
     if webhook_url is not None and not run_in_background:
         return await deny_call(request_details, error_response(400, "invalid_request", "Webhooks require background=true."))
     try:
-        tool = await run_in_threadpool(read_tool, tool_name)
-        policy = tool_filters.load_config(tool["filters"] if tool else None)
-        tool_input = await tool_filters.read_input(request, policy)
+        tool_input, body_size = await tool_filters.read_input(request)
         canonical_input = json.dumps(tool_input, sort_keys=True, separators=(",", ":"), allow_nan=False)
     except tool_filters.FilterBlock as block:
         return await deny_call(request_details, filter_response(block), filter_event=block.audit_event())
-    except psycopg.Error:
-        return await deny_call(
-            request_details, error_response(503, "service_unavailable", "The tool registry is unavailable.")
-        )
     except (ValueError, RecursionError):
         return await deny_call(
             request_details, error_response(400, "invalid_request", "The body must contain valid JSON.")
         )
     request_details["input"] = audit.sanitized_input(tool_input)
+    try:
+        tool, existing = await run_in_threadpool(
+            lookup_tool_call, agent_id, idempotency_key, tool_name, canonical_input, run_in_background, webhook_url,
+        )
+    except psycopg.Error:
+        return await deny_call(
+            request_details, error_response(503, "service_unavailable", "The tool registry is unavailable.")
+        )
     if tool is None:
         return await deny_call(request_details, error_response(404, "tool_not_found", "The requested tool is not registered."))
+    if existing is not None:
+        return await respond_to_replay_or_denial(request_details, existing)
+    try:
+        policy = tool_filters.load_config(tool["filters"])
+        tool_filters.check_input_limits(tool_input, body_size, policy)
+    except tool_filters.FilterBlock as block:
+        return await deny_call(request_details, filter_response(block), filter_event=block.audit_event())
     invalid_input = await run_in_threadpool(validate_input, tool["input_schema"], tool_input)
     if invalid_input is not None:
         return await deny_call(request_details, invalid_input)
@@ -468,17 +477,8 @@ async def run_tool(
         claim_call, agent_id, idempotency_key, tool_name, canonical_input, tool, policy, request.state.request_id,
         run_in_background, webhook_url,
     )
-    if isinstance(claim, CallDenial):
-        return await deny_call(request_details, claim.response, claim.operation_id)
-    if isinstance(claim, CallReplay):
-        failure = await log_request_event({
-            **request_details, "type": "request_replayed", "operation_id": claim.operation_id,
-        })
-        if failure is not None:
-            return failure
-        if claim.response is not None:
-            return claim.response
-        return await wait_for_result(claim.operation_id)
+    if isinstance(claim, (CallDenial, CallReplay)):
+        return await respond_to_replay_or_denial(request_details, claim)
     if isinstance(claim, Response):
         return claim
     try:
@@ -488,6 +488,19 @@ async def run_tool(
         return error_response(503, "service_unavailable", "The gateway could not persist the tool call.")
     finally:
         claim.connection.close()
+
+
+async def respond_to_replay_or_denial(request_details, claim):
+    if isinstance(claim, CallDenial):
+        return await deny_call(request_details, claim.response, claim.operation_id)
+    failure = await log_request_event({
+        **request_details, "type": "request_replayed", "operation_id": claim.operation_id,
+    })
+    if failure is not None:
+        return failure
+    if claim.response is not None:
+        return claim.response
+    return await wait_for_result(claim.operation_id)
 
 
 @app.get("/calls/{operation_id}")
@@ -652,11 +665,56 @@ async def deny_call(request_details, response, operation_id=None, *, filter_even
     return failure if failure is not None else response
 
 
-def read_tool(tool_name):
+SAVED_CALL_QUERY = """
+    SELECT saved.tool_name, saved.canonical_input, saved.operation_id,
+           saved.response_status, saved.response_body, saved.background, saved.webhook_url,
+           saved.attempt_count, approval.state AS approval_state
+    FROM tool_calls AS saved LEFT JOIN tool_approvals AS approval USING (operation_id)
+    WHERE saved.agent_id = %s AND saved.idempotency_key = %s
+"""
+
+
+def lookup_tool_call(agent_id, key, tool_name, canonical_input, run_in_background, webhook_url):
     with connect_db() as connection:
-        return connection.execute(
-            "SELECT url, input_schema, filters, risk_level FROM tools WHERE name = %s", (tool_name,)
+        row = connection.execute(
+            f"""
+            SELECT tools.url, tools.input_schema, tools.filters, tools.risk_level,
+                   permission.agent_id IS NOT NULL AS permitted, saved.*
+            FROM tools
+            LEFT JOIN tool_permissions AS permission ON permission.tool_name = tools.name AND permission.agent_id = %s
+            LEFT JOIN ({SAVED_CALL_QUERY}) AS saved ON true
+            WHERE tools.name = %s
+            """,
+            (agent_id, agent_id, key, tool_name),
         ).fetchone()
+        if row is None or row["operation_id"] is None:
+            return row, None
+        if not row["permitted"]:
+            return row, CallDenial(error_response(403, "forbidden", "The agent may not call this tool."))
+        return row, replay_saved_call(connection, row, tool_name, canonical_input, run_in_background, webhook_url)
+
+
+def replay_saved_call(connection, saved, tool_name, canonical_input, run_in_background, webhook_url):
+    operation_id = saved["operation_id"]
+    if (saved["tool_name"] != tool_name or saved["canonical_input"] != canonical_input
+            or saved["background"] != run_in_background or saved["webhook_url"] != webhook_url):
+        return CallDenial(
+            error_response(409, "idempotency_conflict", "This idempotency key belongs to a different call."),
+            operation_id,
+        )
+    if saved["response_status"] is not None:
+        return CallReplay(operation_id, stored_response(saved))
+    if saved["approval_state"] == "pending":
+        pending = approvals.lock_for_decision(connection, operation_id)
+        if pending["state"] == "pending":
+            if approval_elapsed(connection, pending):
+                return CallReplay(operation_id, expire_approval(connection, pending))
+            return CallReplay(operation_id, pending_approval(operation_id, pending["expires_at"]))
+        if pending["response_status"] is not None:
+            return CallReplay(operation_id, stored_response(pending))
+    if saved["background"]:
+        return CallReplay(operation_id, background_pending(operation_id, saved["attempt_count"]))
+    return CallReplay(operation_id)
 
 
 def claim_call(agent_id: str, key: str, tool_name: str, canonical_input: str, tool: dict, policy: dict, request_id: str,
@@ -690,37 +748,8 @@ def claim_call(agent_id: str, key: str, tool_name: str, canonical_input: str, to
                  run_in_background, webhook_url),
             ).fetchone()
             if created is None:
-                saved = connection.execute(
-                    """
-                    SELECT saved.tool_name, saved.canonical_input, saved.operation_id,
-                           saved.response_status, saved.response_body, saved.background, saved.webhook_url,
-                           saved.attempt_count, approval.state AS approval_state
-                    FROM tool_calls AS saved LEFT JOIN tool_approvals AS approval USING (operation_id)
-                    WHERE saved.agent_id = %s AND saved.idempotency_key = %s
-                    """,
-                    (agent_id, key),
-                ).fetchone()
-                if (saved["tool_name"] != tool_name or saved["canonical_input"] != canonical_input
-                        or saved["background"] != run_in_background or saved["webhook_url"] != webhook_url):
-                    return CallDenial(
-                        error_response(409, "idempotency_conflict", "This idempotency key belongs to a different call."),
-                        saved["operation_id"],
-                    )
-                if saved["response_status"] is not None:
-                    return CallReplay(saved["operation_id"], stored_response(saved))
-                if saved["approval_state"] == "pending":
-                    pending = approvals.lock_for_decision(connection, saved["operation_id"])
-                    if pending["state"] == "pending":
-                        if approval_elapsed(connection, pending):
-                            return CallReplay(saved["operation_id"], expire_approval(connection, pending))
-                        return CallReplay(saved["operation_id"], pending_approval(
-                            pending["operation_id"], pending["expires_at"],
-                        ))
-                    if pending["response_status"] is not None:
-                        return CallReplay(saved["operation_id"], stored_response(pending))
-                if saved["background"]:
-                    return CallReplay(saved["operation_id"], background_pending(saved["operation_id"], saved["attempt_count"]))
-                return CallReplay(saved["operation_id"])
+                saved = connection.execute(SAVED_CALL_QUERY, (agent_id, key)).fetchone()
+                return replay_saved_call(connection, saved, tool_name, canonical_input, run_in_background, webhook_url)
 
             denial = check_admission(connection, agent_id, tool_name)
             if denial is not None:

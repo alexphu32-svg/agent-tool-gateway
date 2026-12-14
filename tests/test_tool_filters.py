@@ -18,6 +18,7 @@ from test_tool_calls import (
     remove_test_agent,
     remove_test_tool,
     request_count,
+    running_gateway,
     stub_script_request,
     successful_response,
 )
@@ -176,3 +177,93 @@ class ToolFilterTest(unittest.TestCase):
         )
         self.assertEqual(request_count(), before)
         self.assertEqual(request_json(f"{GATEWAY_URL}/audit/verify")[2], {"status": "ok"})
+
+    def test_default_body_limits_run_before_the_registry_lookup(self):
+        tool, agent = self.register_tool({})
+        before = request_count()
+        request_body = b'{"reference":"ordinary"}'
+        padding = b" " * (tool_filters.MAX_CALL_BODY_BYTES - len(request_body))
+        deep_body = (
+            b'{"reference":' + b"[" * tool_filters.MAX_CALL_BODY_DEPTH
+            + b"0" + b"]" * tool_filters.MAX_CALL_BODY_DEPTH + b"}"
+        )
+        with connect_db() as locker:
+            locker.execute("LOCK TABLE tools IN ACCESS EXCLUSIVE MODE")
+            for body, reason in (((request_body, padding, b" "), "input_bytes"), (deep_body, "input_depth")):
+                with self.subTest(reason=reason):
+                    request = demo_call({}, agent, tool=tool)
+                    request.data = body
+                    status, headers, result = request_json(request)
+                    self.assertEqual((status, result["error"]["code"]), (413, "input_too_large"))
+                    event = self.assert_filter_event(
+                        agent, "request_denied", "input_limits", "blocked", reason,
+                        request_id=headers["X-Request-ID"],
+                    )
+                    self.assertIsNone(event["input"])
+            request = demo_call({}, agent, tool=tool)
+            request.data = (request_body, padding)
+            status, _, result = request_json(request)
+            self.assertEqual((status, result["error"]["code"]), (503, "service_unavailable"))
+        self.assertEqual(request_count(), before)
+        self.assertEqual(request_json(demo_call({"reference": "ordinary"}, agent, tool=tool))[0], 200)
+        self.assertEqual(request_count(), before + 1)
+
+    def test_authorized_replay_skips_dns_and_input_filters(self):
+        tool, agent = self.register_tool({"url_guard": True})
+        launcher = """
+import asyncio
+import socket
+import sys
+import uvicorn
+
+original_getaddrinfo = asyncio.BaseEventLoop.getaddrinfo
+resolved = False
+
+async def scripted_dns(self, host, port, *args, **kwargs):
+    global resolved
+    if host == "replay.example.test":
+        if resolved:
+            raise socket.gaierror(socket.EAI_AGAIN, "scripted DNS failure")
+        resolved = True
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("8.8.8.8", port))]
+    return await original_getaddrinfo(self, host, port, *args, **kwargs)
+
+asyncio.BaseEventLoop.getaddrinfo = scripted_dns
+uvicorn.run("gateway:app", port=int(sys.argv[1]), log_level="warning", access_log=False)
+"""
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        with running_gateway(port, launcher=launcher) as (url, _):
+            before = request_count()
+            key = uuid4().hex
+            payload = {"reference": "https://replay.example.test/path DROP TABLE example"}
+            original = demo_call(payload, agent, url, tool=tool, key=key)
+            result = successful_response(original)
+            self.assertEqual(result[0], 200)
+            operation_id = json.loads(result[1])["operation_id"]
+            self.assertEqual(successful_response(original), result)
+            event = events_for_agent(agent)[-1]["event"]
+            self.assertEqual((event["type"], event["operation_id"]), ("request_replayed", operation_id))
+
+            status, _, body = request_json(demo_call(payload, agent, url, tool=tool))
+            self.assertEqual((status, body["error"]["code"]), (403, "input_blocked"))
+            self.assert_filter_event(agent, "request_denied", "url_guard", "blocked", "url_resolution_failed")
+            with connect_db() as connection:
+                connection.execute(
+                    """UPDATE tools SET filters = '{"input_injection":true}' WHERE name = %s""", (tool,)
+                )
+            self.assertEqual(successful_response(original), result)
+            status, _, body = request_json(demo_call(payload, agent, url, tool=tool))
+            self.assertEqual((status, body["error"]["code"]), (403, "input_blocked"))
+            self.assert_filter_event(agent, "request_denied", "input_injection", "blocked", "injection_pattern")
+            changed = demo_call({"reference": "another input"}, agent, url, tool=tool, key=key)
+            status, _, body = request_json(changed)
+            self.assertEqual((status, body["error"]["code"]), (409, "idempotency_conflict"))
+
+            with connect_db() as connection:
+                connection.execute("DELETE FROM tool_permissions WHERE agent_id = %s AND tool_name = %s", (agent, tool))
+            status, _, body = request_json(original)
+            self.assertEqual((status, body["error"]["code"]), (403, "forbidden"))
+            self.assertNotIn("operation_id", body)
+            self.assertEqual(request_count(), before + 1)

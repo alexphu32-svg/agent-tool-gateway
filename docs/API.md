@@ -73,9 +73,11 @@ A successful call returns `200`.
 {"operation_id":"op_7f03","status":"succeeded","result":{"reference":"example-123","status":"applied"}}
 ```
 
-After schema validation, agents without a stored permission get `403 forbidden`. The gateway admits up to ten new operations per rolling 60 seconds for each agent/tool pair by default. Admissions survive a gateway restart. A `429 rate_limited` response includes `Retry-After`, sends no request to the stub, and leaves the key available for a later submission.
+Before looking up the tool, the gateway limits call bodies to 64 KiB (65,536 raw bytes) and parsed JSON to 32 levels of container nesting. The root container has depth one. Both limits apply to new calls and replays. A tool can specify stricter input limits for new calls.
 
-For a valid, authorized request, the first accepted call binds the agent's key to the tool, canonical JSON input, and one stable operation ID. JSON object key order and formatting do not change input identity. The same agent reusing the key with a different tool or input gets `409 idempotency_conflict` before dispatch. A matching replay waits for the original terminal result or returns the stored HTTP status and body if it finished. It uses the original admission even at full quota. A wait that times out returns `503 service_unavailable`. Resend the same key and input to check again. The gateway performs recovery at startup, and matching replays use its stored result.
+New calls require a stored permission. The gateway admits up to ten new operations per rolling 60 seconds for each agent/tool pair by default. Admissions survive a gateway restart. A `429 rate_limited` response includes `Retry-After`, sends no request to the stub, and leaves the key available for a later submission.
+
+For a valid, authorized request, the first accepted call binds the agent's key to the tool, canonical JSON input, execution mode, callback URL, and one stable operation ID. JSON object key order and formatting do not change input identity. Reusing the key with different call details returns `409 idempotency_conflict` after permission is checked. An authorized matching replay uses the original admission even at full quota and skips current tool schema checks, input filters, and DNS resolution. It waits for the original result or returns the stored HTTP status and body if the call finished. A wait that times out returns `503 service_unavailable`. Resend the same call details to check again. The gateway performs recovery at startup, and matching replays use its stored result.
 
 A pre-admission denial has no operation ID. A terminal failure of an accepted call carries its operation ID and `status: "failed"`.
 
@@ -93,7 +95,7 @@ A pre-admission denial has no operation ID. A terminal failure of an accepted ca
 | 403 | `forbidden`, `input_blocked` | The agent lacks permission, or an enabled input filter blocks the request or fails closed. |
 | 404 | `tool_not_found` | No tool is registered under that name. |
 | 409 | `idempotency_conflict` | The agent's key is already bound to a different tool or input. |
-| 413 | `input_too_large` | Input exceeds the byte or nesting limit when that filter is enabled. |
+| 413 | `input_too_large` | Input exceeds a gateway or applicable per-tool byte or nesting limit. |
 | 422 | `schema_invalid`, `tool_rejected` | Input fails its schema, with the offending field in `error.field`, or the tool returns a permanent 4xx and the accepted call fails without a retry. |
 | 429 | `rate_limited` | An agent/tool pair already admitted ten new calls in the past 60 seconds. |
 | 503 | `gateway_busy`, `tool_busy`, `circuit_open`, `credential_unavailable`, `service_unavailable` | The gateway ingress queue is full or timed out, the tool has no free execution slot, the circuit is cooling down or probing, the required credential cannot be decrypted, or the gateway cannot complete admission. |
@@ -193,11 +195,11 @@ Pass `filters` when registering a tool. Operators can also update the tool's `fi
 | --- | --- |
 | `url_guard` | Checks HTTP(S) URLs in input text and URL-like fields. It rejects non-web schemes, credentials, internal names, and IP literals or DNS answers that include non-public addresses. DNS failures block the request. |
 | `mask_personal_data` | Replaces recognized email addresses and phone numbers with `[EMAIL]` and `[PHONE]` in the result before storage. |
-| `input_limits` | Enforces the raw request byte budget before parsing and checks container nesting before schema validation. The root container has depth one. |
+| `input_limits` | Applies tighter raw byte and container nesting budgets for new calls before schema validation. |
 | `input_injection` | Blocks recognizable path traversal, shell, and SQL patterns in input text. |
 | `untrusted_output` | Bounds the decoded response body, requires JSON matching the configured schema, and blocks recognizable prompt-injection text. |
 
-The gateway checks input limits before schema validation, then applies the URL and injection checks before permission, admission, or dispatch. Output validation runs before masking, including when recovery retrieves a committed result. Output blocks are terminal with no further execution attempt. An enabled filter that cannot complete blocks the input or output. A blocked retry with an earlier ambiguous attempt keeps `outcome_unknown` and records the filter block.
+For new calls, the gateway checks per-tool limits before schema validation, then applies URL and injection checks before admission and dispatch. Authorized matching replays return the original outcome without repeating those checks. Output validation runs before masking, including when recovery retrieves a committed result. Output blocks are terminal with no further execution attempt. An enabled filter that cannot complete blocks the input or output. A blocked retry with an earlier ambiguous attempt keeps `outcome_unknown` and records the filter block.
 
 URL checks examine the supplied input and its DNS answers at validation time. A tool that fetches URLs must pin the validated destination and check every redirect and connection, since the gateway cannot observe the tool's outgoing connections. Text patterns can miss obfuscated attacks and may block legitimate text. Masking covers recognized emails and phone numbers, so tools must handle names and other sensitive values separately. Schema references can resolve within the supplied schema document.
 

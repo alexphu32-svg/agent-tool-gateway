@@ -609,6 +609,26 @@ The commit includes the 54-test Compose result and both short-ramp measurements 
 
 ---
 
+## Entry 43
+
+**What I asked for**
+
+Enforce default body size and depth limits before the registry lookup. Return authorized matching replays before rerunning DNS or input filters, then add regression tests, run the full Compose suite, and commit.
+
+**Implementation**
+
+I chose a 64 KiB raw body cap and a maximum parsed JSON container depth of 32 for tool calls. The gateway streams the body and checks these caps before reading the registry. New calls still use any stricter per-tool limits.
+
+The registry query also checks for the agent's saved key and current permission. A matching replay returns the original result or follows the existing in-flight path before loading the current filter policy. The match still includes canonical input, tool name, execution mode, and callback URL. New claims still check permission under lock and handle concurrent inserts through the same replay logic.
+
+**What we checked**
+
+With the registry table locked, an oversized chunked body and overly nested JSON each returned 413 and recorded the corresponding input-limit denial. A body at the exact byte cap reached the locked registry and received 503. The replay regression made DNS fail after the original call, then changed the input filter and revoked the permission. The original response stayed replayable through the DNS and policy changes, while fresh calls still applied those checks. A changed call returned 409, the revoked permission returned 403, and exactly one tool request was sent.
+
+All 56 Compose tests passed in 169.402 seconds. The audit chain verified as `ok`. I removed the isolated test project and its Postgres volume.
+
+---
+
 ## Decisions I made myself
 
 - I chose one stable operation ID per accepted call and reuse it across retries and restarts. Each stub commits the simulated action and its result in one transaction. A repeat request with the same operation ID returns the stored result without repeating the action. If a tool lacks that guarantee and an interruption leaves the outcome ambiguous, the call ends in `failed` with `outcome_unknown`. The gateway never automatically replays that call.
