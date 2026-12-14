@@ -278,6 +278,30 @@ All 29 Compose tests passed. A 20-call burst sent five requests to the tool and 
 
 ---
 
+## Entry 23
+
+**What I asked for**
+
+Commit the tested concurrency slice. Then add configurable, fail-closed URL blocking, personal-data masking, input size and depth limits, input injection checks, and untrusted output checks. Verify the gateway and audit behavior in Compose.
+
+**What we checked**
+
+The concurrency slice was committed as `98c10f762214f458ec02a2271137f8c1ec1880f5`. The filter tests verified that private and non-web URLs, oversized or deeply nested input, and injection patterns reach no tool. A mixed public and private DNS answer was blocked. Live and recovered results had recognized email addresses and phone numbers masked before storage and replay. Invalid output shape, size, prompt text, or schema evaluation produced terminal `output_blocked` responses. Denial and terminal events recorded the filter, action, and reason without matched values. Invalid stored filter configuration failed closed. The full Compose suite passed all 35 tests.
+
+---
+
+## Entry 24
+
+**What I asked for**
+
+Confirm the URL-blocking and personal-data masking assertions, log the verification, and commit the filter code, tests, and documentation.
+
+**What we checked**
+
+All six focused filter tests passed in Compose. The URL guard test verifies that internal and non-web URLs return `403 input_blocked`, produce no stub execution requests, and create denial events without the blocked URLs. The masking test verifies that live and recovered results replace emails and phone numbers before storage and replay, and that the terminal event records the masking action without the original values. The full 35-test Compose suite passed before this log-only follow-up.
+
+---
+
 ## Decisions I made myself
 
 - I chose one stable operation ID per accepted call and reuse it across retries and restarts. Each stub commits the simulated action and its result in one transaction. A repeat request with the same operation ID returns the stored result without repeating the action. If a tool lacks that guarantee and an interruption leaves the outcome ambiguous, the call ends in `failed` with `outcome_unknown`. The gateway never automatically replays that call.

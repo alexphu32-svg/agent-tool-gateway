@@ -27,7 +27,7 @@ Features 1–6 first. Choices beyond the agreed idempotency and recovery contrac
 
 ## 6. Safety filters
 
-- Configure filters per tool. Fail closed and audit blocks and changes. Check input size, depth, URLs, and injection. Check output shape, size, and prompt injection, then mask personal data. Patterns miss novel phrasing. Check resolved addresses and redirects.
+- Snapshot each tool's configured filters at admission. Check input bytes and nesting before schema validation, then check input URLs and injection before dispatch. Validate output size, schema, and prompt text before masking recognized emails and phone numbers and storing the result. Blocks and masking add fixed audit codes. Pattern checks have false positives and can miss obfuscated text. The URL guard checks DNS answers, and tools that fetch URLs must pin the checked destination and validate every redirect themselves.
 
 ## 7. Order of checks
 

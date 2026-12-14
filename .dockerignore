@@ -7,5 +7,6 @@
 !settings.py
 !stub.py
 !tool_control.py
+!tool_filters.py
 !tests/
 !tests/test_*.py

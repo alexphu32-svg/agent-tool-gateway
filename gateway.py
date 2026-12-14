@@ -1,11 +1,10 @@
 import json
 from asyncio import sleep, timeout
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import timedelta
 from math import ceil
 from time import monotonic
-from typing import Any
 from urllib.parse import urljoin, urlsplit
 from uuid import uuid4
 
@@ -15,10 +14,13 @@ from fastapi import FastAPI, Header, Request
 from fastapi.responses import JSONResponse, Response
 from jsonschema import Draft202012Validator, SchemaError, ValidationError
 from psycopg.types.json import Jsonb
+from referencing import Registry
+from referencing.exceptions import Unresolvable
 from starlette.concurrency import run_in_threadpool
 
 import audit
 import tool_control
+import tool_filters
 from database import connect_db
 from settings import settings
 
@@ -43,6 +45,7 @@ class CallClaim:
     dispatch_url: str | None = None
     connection: psycopg.Connection | None = None
     attempts: int | None = 0
+    filters: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -55,6 +58,12 @@ class CallReplay:
 class CallDenial:
     response: Response
     operation_id: str | None = None
+
+
+@dataclass(frozen=True)
+class FilteredOutcome:
+    response: Response
+    filter_event: dict
 
 
 @asynccontextmanager
@@ -113,7 +122,11 @@ async def lifespan(app: FastAPI):
             ALTER TABLE tool_calls
                 ADD COLUMN IF NOT EXISTS dispatch_url text,
                 ADD COLUMN IF NOT EXISTS attempt_count integer,
-                ADD COLUMN IF NOT EXISTS admitted_at timestamptz
+                ADD COLUMN IF NOT EXISTS admitted_at timestamptz,
+                ADD COLUMN IF NOT EXISTS filter_config jsonb
+        """)
+        connection.execute("""
+            ALTER TABLE tools ADD COLUMN IF NOT EXISTS filters jsonb CHECK (jsonb_typeof(filters) = 'object')
         """)
         audit.initialize(connection)
         tool_control.initialize(connection)
@@ -168,7 +181,7 @@ def list_tools():
     try:
         with connect_db() as connection:
             tools = connection.execute(
-                "SELECT name, url, input_schema, concurrency_limit FROM tools ORDER BY name"
+                "SELECT name, url, input_schema, concurrency_limit, filters FROM tools ORDER BY name"
             ).fetchall()
     except psycopg.Error:
         return error_response(503, "service_unavailable", "The tool registry is unavailable.")
@@ -176,8 +189,9 @@ def list_tools():
 
 
 def registered_tool(row):
-    if row["concurrency_limit"] is None:
-        del row["concurrency_limit"]
+    for optional in ("concurrency_limit", "filters"):
+        if row[optional] is None:
+            del row[optional]
     return row
 
 
@@ -219,20 +233,26 @@ async def register_tool(request: Request):
         return error_response(422, "invalid_registration", "input_schema must be a valid Draft 2020-12 JSON Schema.")
     if "concurrency_limit" in registration and (type(limit) is not int or not 0 < limit <= 2_147_483_647):
         return error_response(422, "invalid_registration", "concurrency_limit must be a positive Postgres integer.")
+    filters = None
+    if "filters" in registration:
+        try:
+            filters = tool_filters.validate_config(registration["filters"])
+        except ValueError as error:
+            return error_response(422, "invalid_registration", str(error))
 
-    return await run_in_threadpool(insert_tool, name, url, schema, limit)
+    return await run_in_threadpool(insert_tool, name, url, schema, limit, filters)
 
 
-def insert_tool(name, url, schema, limit):
+def insert_tool(name, url, schema, limit, filters):
     try:
         with connect_db() as connection:
             tool = connection.execute(
                 """
-                INSERT INTO tools (name, url, input_schema, concurrency_limit) VALUES (%s, %s, %s, %s)
+                INSERT INTO tools (name, url, input_schema, concurrency_limit, filters) VALUES (%s, %s, %s, %s, %s)
                 ON CONFLICT (name) DO NOTHING
-                RETURNING name, url, input_schema, concurrency_limit
+                RETURNING name, url, input_schema, concurrency_limit, filters
                 """,
-                (name, url, Jsonb(schema), limit),
+                (name, url, Jsonb(schema), limit, Jsonb(filters) if filters is not None else None),
             ).fetchone()
     except (psycopg.DataError, UnicodeError):
         return error_response(422, "invalid_registration", "The registry cannot store this registration.")
@@ -258,15 +278,32 @@ async def run_tool(
             request_details, error_response(400, "invalid_request", "X-Agent-ID and Idempotency-Key are required.")
         )
     try:
-        tool_input = await request.json()
+        tool = await run_in_threadpool(read_tool, tool_name)
+        policy = tool_filters.load_config(tool["filters"] if tool else None)
+        tool_input = await tool_filters.read_input(request, policy)
         canonical_input = json.dumps(tool_input, sort_keys=True, separators=(",", ":"), allow_nan=False)
-    except ValueError:
+    except tool_filters.FilterBlock as block:
+        return await deny_call(request_details, filter_response(block), filter_event=block.audit_event())
+    except psycopg.Error:
+        return await deny_call(
+            request_details, error_response(503, "service_unavailable", "The tool registry is unavailable.")
+        )
+    except (ValueError, RecursionError):
         return await deny_call(
             request_details, error_response(400, "invalid_request", "The body must contain valid JSON.")
         )
     request_details["input"] = audit.sanitized_input(tool_input)
+    if tool is None:
+        return await deny_call(request_details, error_response(404, "tool_not_found", "The requested tool is not registered."))
+    invalid_input = await run_in_threadpool(validate_input, tool["input_schema"], tool_input)
+    if invalid_input is not None:
+        return await deny_call(request_details, invalid_input)
+    try:
+        await tool_filters.check_input(tool_input, policy)
+    except tool_filters.FilterBlock as block:
+        return await deny_call(request_details, filter_response(block), filter_event=block.audit_event())
     claim = await run_in_threadpool(
-        claim_call, agent_id, idempotency_key, tool_name, tool_input, canonical_input
+        claim_call, agent_id, idempotency_key, tool_name, canonical_input, tool["url"], policy
     )
     if isinstance(claim, CallDenial):
         return await deny_call(request_details, claim.response, claim.operation_id)
@@ -280,9 +317,8 @@ async def run_tool(
             return claim.response
         return await wait_for_result(claim.operation_id)
     try:
-        response = await dispatch(request.app.state.tool_client, claim, tool_name, tool_input)
-        await run_in_threadpool(store_result, claim, response)
-        return response
+        outcome = await dispatch(request.app.state.tool_client, claim, tool_name, tool_input)
+        return await run_in_threadpool(store_result, claim, outcome)
     except psycopg.Error:
         return error_response(503, "service_unavailable", "The gateway could not persist the tool call.")
     finally:
@@ -297,33 +333,33 @@ async def log_request_event(event):
     return None
 
 
-async def deny_call(request_details, response, operation_id=None):
-    failure = await log_request_event({
+async def deny_call(request_details, response, operation_id=None, *, filter_event=None):
+    event = {
         **request_details,
         "type": "request_denied",
         "operation_id": operation_id,
         "http_status": response.status_code,
         "reason": json.loads(response.body)["error"]["code"],
-    })
+    }
+    if filter_event is not None:
+        event["filters"] = [filter_event]
+    failure = await log_request_event(event)
     return failure if failure is not None else response
 
 
-def claim_call(agent_id: str, key: str, tool_name: str, tool_input: Any, canonical_input: str):
+def read_tool(tool_name):
+    with connect_db() as connection:
+        return connection.execute(
+            "SELECT url, input_schema, filters FROM tools WHERE name = %s", (tool_name,)
+        ).fetchone()
+
+
+def claim_call(agent_id: str, key: str, tool_name: str, canonical_input: str, url: str, policy: dict):
     connection = None
     owned = False
     try:
         connection = connect_db()
         with connection.transaction():
-            tool = connection.execute(
-                "SELECT url, input_schema FROM tools WHERE name = %s", (tool_name,)
-            ).fetchone()
-            if tool is None:
-                return CallDenial(error_response(404, "tool_not_found", "The requested tool is not registered."))
-
-            invalid_input = validate_input(tool["input_schema"], tool_input)
-            if invalid_input is not None:
-                return CallDenial(invalid_input)
-
             permission = connection.execute(
                 """
                 SELECT 1 FROM tool_permissions WHERE agent_id = %s AND tool_name = %s
@@ -339,12 +375,12 @@ def claim_call(agent_id: str, key: str, tool_name: str, tool_input: Any, canonic
                 """
                 INSERT INTO tool_calls
                     (agent_id, idempotency_key, tool_name, canonical_input, operation_id,
-                     dispatch_url, attempt_count, admitted_at)
-                VALUES (%s, %s, %s, %s, %s, %s, 0, clock_timestamp())
+                     dispatch_url, attempt_count, admitted_at, filter_config)
+                VALUES (%s, %s, %s, %s, %s, %s, 0, clock_timestamp(), %s)
                 ON CONFLICT (agent_id, idempotency_key) DO NOTHING
                 RETURNING operation_id
                 """,
-                (agent_id, key, tool_name, canonical_input, operation_id, tool["url"]),
+                (agent_id, key, tool_name, canonical_input, operation_id, url, Jsonb(policy)),
             ).fetchone()
             if created is None:
                 saved = connection.execute(
@@ -370,7 +406,7 @@ def claim_call(agent_id: str, key: str, tool_name: str, tool_input: Any, canonic
             # Hold ownership across the admission commit and all outbound attempts.
             connection.execute("SELECT pg_advisory_lock(hashtextextended(%s, 0))", (operation_id,))
         owned = True
-        return CallClaim(operation_id, tool["url"], connection)
+        return CallClaim(operation_id, url, connection, filters=policy)
     except psycopg.Error:
         return CallDenial(error_response(503, "service_unavailable", "The gateway could not check admission."))
     finally:
@@ -408,7 +444,8 @@ async def wait_for_result(operation_id):
     return error_response(503, "service_unavailable", "The original result is not ready. Retry with the same key.")
 
 
-def store_result(claim, response):
+def store_result(claim, result):
+    response = result.response if isinstance(result, FilteredOutcome) else result
     outcome = json.loads(response.body)
     with claim.connection.transaction():
         saved = claim.connection.execute(
@@ -420,7 +457,7 @@ def store_result(claim, response):
             (response.status_code, response.body, claim.operation_id),
         ).fetchone()
         if saved is not None:
-            audit.append_event(claim.connection, {
+            event = {
                 "type": "operation_terminal",
                 "operation_id": claim.operation_id,
                 "agent_id": saved["agent_id"],
@@ -431,7 +468,11 @@ def store_result(claim, response):
                 "reason": outcome.get("error", {}).get("code"),
                 "admitted_at": saved["admitted_at"].isoformat() if saved["admitted_at"] is not None else None,
                 "attempt_count": saved["attempt_count"],
-            })
+            }
+            if isinstance(result, FilteredOutcome):
+                event["filters"] = [result.filter_event]
+            audit.append_event(claim.connection, event)
+    return response
 
 
 def reserve_attempt(claim, tool_name):
@@ -467,6 +508,7 @@ def claim_recovery(operation_id):
             row = connection.execute(
                 """
                 SELECT saved.tool_name, saved.canonical_input, saved.attempt_count,
+                       COALESCE(saved.filter_config, tools.filters) AS filter_config,
                        COALESCE(saved.dispatch_url, tools.url) AS dispatch_url
                 FROM tool_calls AS saved LEFT JOIN tools ON tools.name = saved.tool_name
                 WHERE saved.operation_id = %s AND saved.response_status IS NULL
@@ -474,7 +516,7 @@ def claim_recovery(operation_id):
                 (operation_id,),
             ).fetchone()
         if row is not None:
-            call = CallClaim(operation_id, row["dispatch_url"], connection, row["attempt_count"])
+            call = CallClaim(operation_id, row["dispatch_url"], connection, row["attempt_count"], row["filter_config"])
             return call, row["tool_name"], row["canonical_input"]
     finally:
         if call is None:
@@ -495,21 +537,31 @@ async def recover_interrupted_calls(client):
 
 
 async def recover_call(client, claim, tool_name, canonical_input):
+    try:
+        claim = replace(claim, filters=tool_filters.load_config(claim.filters))
+    except tool_filters.FilterBlock as block:
+        return blocked_outcome(claim.operation_id, block)
     can_dispatch = claim.attempts == 0 and claim.dispatch_url is not None
     if claim.dispatch_url == STUB_INVOKE_URL:
-        committed, missing = await read_stub_result(client, claim.dispatch_url, claim.operation_id)
+        committed, missing = await read_stub_result(client, claim)
         if committed is not None:
             return committed
         if missing and claim.attempts is not None and claim.attempts < settings.tool_max_attempts:
             can_dispatch = True
     if can_dispatch:
-        return await dispatch(client, claim, tool_name, json.loads(canonical_input))
+        tool_input = json.loads(canonical_input)
+        try:
+            tool_filters.check_saved_input(tool_input, claim.filters)
+            await tool_filters.check_input(tool_input, claim.filters)
+        except tool_filters.FilterBlock as block:
+            return blocked_outcome(claim.operation_id, block, ambiguous=bool(claim.attempts))
+        return await dispatch(client, claim, tool_name, tool_input)
     return unknown_outcome(claim.operation_id)
 
 
 def validate_input(schema, tool_input):
     try:
-        Draft202012Validator(schema).validate(tool_input)
+        Draft202012Validator(schema, registry=Registry()).validate(tool_input)
     except ValidationError as exc:
         path = list(exc.absolute_path)
         if exc.validator == "required":
@@ -517,6 +569,8 @@ def validate_input(schema, tool_input):
         pointer_parts = [str(part).replace("~", "~0").replace("/", "~1") for part in path]
         field = "".join(f"/{part}" for part in pointer_parts)
         return error_response(422, "schema_invalid", exc.message, field=field)
+    except (Unresolvable, RecursionError):
+        return error_response(422, "schema_invalid", "The input schema could not validate this request.")
     return None
 
 
@@ -565,6 +619,11 @@ async def dispatch(client, claim, tool_name, tool_input):
     timed_out = False
 
     for attempt in range(claim.attempts, settings.tool_max_attempts):
+        if attempt > claim.attempts:
+            try:
+                await tool_filters.check_input(tool_input, claim.filters)
+            except tool_filters.FilterBlock as block:
+                return blocked_outcome(operation_id, block, ambiguous=ambiguous)
         permit = await run_in_threadpool(reserve_attempt, claim, tool_name)
         if isinstance(permit, str):
             blocked = permit
@@ -573,9 +632,11 @@ async def dispatch(client, claim, tool_name, tool_input):
         healthy = None
         try:
             async with timeout(settings.tool_timeout_seconds):
-                response = await client.post(url, content=body, headers=headers)
+                async with client.stream("POST", url, content=body, headers=headers) as response:
+                    if response.is_success:
+                        payload = await tool_filters.read_output(response, claim.filters)
             if response.is_success:
-                result = tool_success(operation_id, response.json())
+                result = tool_success(operation_id, payload, claim.filters)
                 healthy = True
                 return result
             if response.is_client_error:
@@ -588,6 +649,9 @@ async def dispatch(client, claim, tool_name, tool_input):
             healthy = False
             if not (replay_safe and response.headers.get("X-Operation-Not-Applied") == "true"):
                 ambiguous = True
+        except tool_filters.FilterBlock as block:
+            healthy = True
+            return blocked_outcome(operation_id, block)
         except (httpx.ConnectTimeout, httpx.PoolTimeout):
             healthy = False
             timed_out = True
@@ -597,7 +661,7 @@ async def dispatch(client, claim, tool_name, tool_input):
             healthy = False
             timed_out = True
             ambiguous = True
-        except (httpx.RequestError, httpx.InvalidURL, ValueError):
+        except (httpx.RequestError, httpx.InvalidURL, ValueError, RecursionError):
             healthy = False
             ambiguous = True
         finally:
@@ -609,7 +673,7 @@ async def dispatch(client, claim, tool_name, tool_input):
         delay = min(delay * 2, 5)
 
     if replay_safe and (blocked is None or ambiguous):
-        committed, _ = await read_stub_result(client, url, operation_id)
+        committed, _ = await read_stub_result(client, claim)
         if committed is not None:
             return committed
     if ambiguous:
@@ -624,8 +688,29 @@ async def dispatch(client, claim, tool_name, tool_input):
     )
 
 
-def tool_success(operation_id, result):
-    return JSONResponse({"operation_id": operation_id, "status": "succeeded", "result": result})
+def filter_response(block, operation_id=None):
+    code, message = {
+        403: ("input_blocked", "An input filter blocked the request."),
+        413: ("input_too_large", "The request exceeds the tool's input limits."),
+        502: ("output_blocked", "An output filter blocked the tool result."),
+    }[block.status]
+    return error_response(block.status, code, message, operation_id=operation_id)
+
+
+def blocked_outcome(operation_id, block, *, ambiguous=False):
+    response = unknown_outcome(operation_id) if ambiguous else filter_response(block, operation_id)
+    return FilteredOutcome(response, block.audit_event())
+
+
+def tool_success(operation_id, result, policy):
+    result, event = tool_filters.check_output(result, policy)
+    try:
+        response = JSONResponse({"operation_id": operation_id, "status": "succeeded", "result": result})
+    except (ValueError, RecursionError) as error:
+        if policy.get("mask_personal_data"):
+            raise tool_filters.FilterBlock("mask_personal_data", "filter_error", 502) from error
+        raise
+    return FilteredOutcome(response, event) if event is not None else response
 
 
 def unknown_outcome(operation_id):
@@ -635,12 +720,16 @@ def unknown_outcome(operation_id):
     )
 
 
-async def read_stub_result(client, url, operation_id):
+async def read_stub_result(client, claim):
+    operation_id = claim.operation_id
+    successful_lookup = False
     try:
         async with timeout(settings.tool_timeout_seconds):
-            response = await client.get(urljoin(url, f"/operations/{operation_id}"))
+            async with client.stream("GET", urljoin(claim.dispatch_url, f"/operations/{operation_id}")) as response:
+                successful_lookup = response.is_success
+                if successful_lookup or response.status_code == 404:
+                    result = await tool_filters.read_output(response, claim.filters, envelope=True)
         if response.is_success:
-            result = response.json()
             if (
                 isinstance(result, dict)
                 and result.get("operation_id") == operation_id
@@ -648,11 +737,13 @@ async def read_stub_result(client, url, operation_id):
                 and result.get("execution_status") == 200
                 and "execution_body" in result
             ):
-                return tool_success(operation_id, result["execution_body"]), False
+                return tool_success(operation_id, result["execution_body"], claim.filters), False
         if response.status_code == 404:
-            result = response.json()
             if isinstance(result, dict) and isinstance(result.get("error"), dict):
                 return None, result["error"].get("code") == "result_not_found"
-    except (TimeoutError, httpx.RequestError, ValueError):
+    except tool_filters.FilterBlock as block:
+        if successful_lookup:
+            return blocked_outcome(operation_id, block), False
+    except (TimeoutError, httpx.RequestError, ValueError, RecursionError):
         pass
     return None, False

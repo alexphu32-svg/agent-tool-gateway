@@ -25,7 +25,7 @@ Postgres responding returns `200 {"status":"ok"}`. A failed database check retur
 
 ### Register and list tools
 
-Register and list tools in Postgres. Registration accepts a nonempty name that fits in one URL path segment, an absolute HTTP or HTTPS execution URL, and a Draft 2020-12 JSON Schema for input. An optional positive integer `concurrency_limit` overrides the gateway default for that tool. Calls to newly registered tools require a separate stored permission. The `demo` tool and its `agent-demo` permission are available after startup.
+Register and list tools in Postgres. Registration accepts a nonempty name that fits in one URL path segment, an absolute HTTP or HTTPS execution URL, and a Draft 2020-12 JSON Schema for input. An optional positive integer `concurrency_limit` overrides the gateway default for that tool. An optional `filters` object configures that tool's input and output checks. Calls to newly registered tools require a separate stored permission. The `demo` tool and its `agent-demo` permission are available after startup.
 
 ```http
 POST /tools HTTP/1.1
@@ -97,6 +97,32 @@ The breaker opens after `TOOL_BREAKER_FAILURE_THRESHOLD` consecutive unhealthy o
 
 Blocked attempts consume zero execution attempts. A cap or breaker rejection after admission is stored under the original key. If an earlier attempt may have committed, the gateway uses a known committed result or stores `outcome_unknown`.
 
+### Configure tool filters
+
+Pass `filters` when registering a tool. Operators can also update the tool's `filters` JSON object in Postgres. Omitted filters are disabled. Unknown filters, malformed options, and invalid output schemas are rejected at registration. The gateway snapshots the policy for each admitted operation, including its retries and recovery. An idempotent replay returns the stored, filtered result. Stored results keep the policy they were processed under.
+
+```json
+{
+  "url_guard": true,
+  "mask_personal_data": true,
+  "input_limits": {"max_bytes": 4096, "max_depth": 6},
+  "input_injection": true,
+  "untrusted_output": {"max_bytes": 8192, "schema": {"type": "object"}}
+}
+```
+
+| Filter | Behavior |
+| --- | --- |
+| `url_guard` | Checks HTTP(S) URLs in input text and URL-like fields. It rejects non-web schemes, credentials, internal names, and IP literals or DNS answers that include non-public addresses. DNS failures block the request. |
+| `mask_personal_data` | Replaces recognized email addresses and phone numbers with `[EMAIL]` and `[PHONE]` in the result before storage. |
+| `input_limits` | Enforces the raw request byte budget before parsing and checks container nesting before schema validation. The root container has depth one. |
+| `input_injection` | Blocks recognizable path traversal, shell, and SQL patterns in input text. |
+| `untrusted_output` | Bounds the decoded response body, requires JSON matching the configured schema, and blocks recognizable prompt-injection text. |
+
+The gateway checks input limits before schema validation, then applies the URL and injection checks before permission, admission, or dispatch. Output validation runs before masking, including when recovery retrieves a committed result. Output blocks are terminal with no further execution attempt. An enabled filter that cannot complete blocks the input or output. A blocked retry with an earlier ambiguous attempt keeps `outcome_unknown` and records the filter block.
+
+URL checks examine the supplied input and its DNS answers at validation time. A tool that fetches URLs must pin the validated destination and check every redirect and connection, since the gateway cannot observe the tool's outgoing connections. Text patterns can miss obfuscated attacks and may block legitimate text. Masking covers recognized emails and phone numbers, so tools must handle names and other sensitive values separately. Schema references can resolve within the supplied schema document.
+
 ### Verify the audit chain
 
 ```http
@@ -110,7 +136,7 @@ A Postgres row lock on the chain head serializes appends. Each record hashes its
 
 - The gateway commits one `operation_terminal` event with each operation's terminal result, including results recovered at startup. The event includes the operation ID, agent and tool identifiers, input summary, HTTP status, outcome, admission and event timestamps, and the durable attempt count. Read-only lookups consume zero attempts. Completed operations from before audit was enabled have no backfilled terminal events.
 - Each denied call writes a `request_denied` event with its request ID, reason, and original operation ID when applicable. Each matching replay writes a `request_replayed` event with its request ID and the original operation ID, including while it waits for the result. These request events leave the terminal event count unchanged.
-- The input summary records the top-level shape and, for objects or arrays, the field or item count. Requests rejected before parsing have a `null` summary. The audit log omits input field names and values, result bodies, idempotency keys, and free-form error text.
+- The input summary records the top-level shape and, for objects or arrays, the field or item count. Requests rejected before parsing have a `null` summary. The audit log omits input field names and values, result bodies, idempotency keys, and free-form error text. A filter block or change adds a `filters` array with its `name`, `action` (`blocked` or `changed`), and machine-readable `reason` to the denial or terminal audit event.
 
 ## Tool contract
 
@@ -161,3 +187,4 @@ Stub errors use the same `{"error":{"code":"…","message":"…"}}` envelope wit
 - 2026-12-14 — Added startup recovery with durable attempt counts and a result lookup before resending interrupted calls.
 - 2026-12-14 — Added the Postgres audit chain, atomic terminal auditing, separate denial and replay events, and `GET /audit/verify`.
 - 2026-12-14 — Added per-tool execution caps and a shared circuit breaker for initial attempts, retries, and recovery resends.
+- 2026-12-14 — Added configurable input and output filters, fail-closed outcomes, and audit metadata for blocks and masking.
