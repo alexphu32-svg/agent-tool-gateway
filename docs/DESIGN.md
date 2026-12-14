@@ -1,0 +1,57 @@
+# Design note
+
+Features 1–6 first. Choices beyond the agreed idempotency and recovery contract are proposals.
+
+## 1. Data model
+
+- Postgres tables for tools (name, URL, schema, settings), permissions (agent, tool), admissions (agent, tool, time), calls (agent, key, tool, canonical input, operation ID, state, attempts, result), and audit (sequence, previous hash, event).
+
+## 2. Rate limit
+
+- Sliding 60-second window. Serialize admissions per agent and tool in Postgres and check and record them in one transaction using database time. Admit ten new calls per window across restarts. Authorized replays use the original admission.
+
+## 3. No double runs
+
+- Unique on agent and key. Duplicates wait for or return the original result. A changed tool or input returns `409 Conflict` before dispatch.
+- Persist one operation ID per accepted call and reuse it across retries and restarts. Each stub commits the simulated action and result together. Replays return the stored result.
+- States: `pending → running → succeeded | failed`. Persist dispatch intent before sending. Resume if dispatch was impossible. Use stub replay or read-only result lookup at the attempt limit. An ambiguous interruption without the atomic tool guarantee ends in `failed` with `outcome_unknown` and no automatic replay.
+- Set per-attempt timeouts, exponential backoff, and a configurable attempt limit. Skip retries on tool 4xx. Confirm how the retry rule applies to ambiguous live failures without the guarantee.
+
+## 4. Audit chain
+
+- Lock the chain head during append. Hash the sequence, previous hash, agent, tool, redacted input, outcome, timestamps, and attempt count. Commit terminal state, result, and audit together. Log denials and replays. Omit personal-data values.
+
+## 5. Concurrency
+
+- Use expiring per-tool slot leases for crash recovery. Return 503 at capacity. Apply the cap and breaker to every attempt and allow one shared probe after cooldown.
+
+## 6. Safety filters
+
+- Configure filters per tool. Fail closed and audit blocks and changes. Check input size, depth, URLs, and injection. Check output shape, size, and prompt injection, then mask personal data. Patterns miss novel phrasing. Check resolved addresses and redirects.
+
+## 7. Order of checks
+
+- Size/depth → schema → input filters → permission → replay or admission → breaker/cap → dispatch → output filters → terminal commit. Validate early and authorize access to stored results.
+
+## 8. Features 9–13
+
+- Extend calls with durable work, a signed webhook outbox, approval state and expiry, and versioned encrypted credentials. Add audit pagination, tail verification, and checkpoints. Measure throughput and gateway latency under load.
+
+## 9. Not building
+
+- Defer 7–13 until 1–6 pass to protect time for failure and concurrency tests.
+
+## Changes during the day
+
+- I asked how to handle a crash that leaves the tool call outcome ambiguous. Balaji delegated the design decision to me.
+
+## What I've proven
+
+Planned tests. No points claimed yet.
+
+1. **Registry (4)** — Register and list a tool. Invalid input gets a field-specific 4xx with zero stub requests.
+2. **Policy (10)** — Check 403 and a 50-call burst with 10 admitted and 40 responses with 429. Throttling persists after restart within the window.
+3. **Idempotency (10)** — Replay in flight and after completion. Check matching results, one delivery, and one effect. Changed tool or input returns 409 with no dispatch.
+4. **Retries (6)** — Script 5xx, timeout, then success. Check increasing delays, stable ID, retry exhaustion, and immediate stop on 4xx.
+5. **Crash safety (10)** — Kill before dispatch, after tool commit, and after gateway commit. Verify terminal result and audit. Count durable effects separately from deliveries. For ambiguous unsupported calls, verify `outcome_unknown` and zero replays.
+6. **Audit (10)** — Verify one complete chain under concurrent writes. Edit and delete an interior row in separate runs. Expect the broken record or gap from `GET /audit/verify`.

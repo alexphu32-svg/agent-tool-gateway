@@ -1,0 +1,91 @@
+# AI log
+
+Fill this in as you go, not at the end. Short entries are fine.
+
+We're not counting how often you used AI. We want to see that you checked its work.
+
+---
+
+## Entry 1
+
+**What I asked for**
+
+Review features 1-6 and challenge my crash-recovery design while preserving the agreed idempotency contract.
+
+**What it got wrong**
+
+The review recommended scoping keys by agent and tool. That would let an agent reuse a key on a different tool and trigger a second operation.
+
+**How I caught it**
+
+I checked what would happen if one agent used the same key for two tools. The proposed scope would treat those requests as separate calls.
+
+**What I changed**
+
+Idempotency keys stay scoped to the agent. If the same agent reuses a key with a different tool or input, the gateway returns `409 Conflict` without dispatching the tool.
+
+---
+
+## Entry 2
+
+**What I asked for**
+
+Record my crash-recovery decision in the AI log and the design note, and note that Balaji delegated the decision to me.
+
+**What we checked**
+
+Read back both files to verify the decision appears in the requested sections, including the stable operation ID, the atomic stub transaction, and the ambiguous outcome handling. Verified that the design note records Balaji delegating the decision.
+
+---
+
+## Entry 3
+
+**What I asked for**
+
+Draft the one-page design note from the brief and our decisions, including tests for features 1–6.
+
+**What we checked**
+
+Checked the brief's design headings and integration checks against the draft. Verified all six test scenarios, the agent-scoped key and 409 behavior, the crash-recovery contract, and the note about Balaji. The planned tests still need to be built and run.
+
+---
+
+## Entry 4
+
+**What I asked for**
+
+Set up FastAPI, Postgres, and one HTTP stub in Docker Compose with environment settings, `/health`, and a smoke test. Leave gateway features for later.
+
+**What we checked**
+
+Validated the Compose configuration and ran the documented start and test commands. All three services became healthy. The host received `200` from `/health`, and the smoke test passed against the live gateway, Postgres, and stub.
+
+---
+
+## Entry 5
+
+**What I asked for**
+
+Put the design and AI log in the interview repo's `docs/` folder, log the task, commit only those two files, and push if the interview remote is configured.
+
+**What we checked**
+
+Both files are in `candidate/docs/`. Git did not find a checkout in either the workspace root or `candidate/`, and the nearby checkouts did not match the project. The docs are ready, but the commit and push are pending the interview checkout path.
+
+---
+
+## Entry 6
+
+**What I asked for**
+
+Initialize Git in `candidate`, commit only `docs/DESIGN.md` and `docs/AI-LOG.md`, and push to a new private GitHub repository named `agent-tool-gateway`.
+
+**What we checked**
+
+Confirmed the new repository starts on `main` with an empty index. The commit step checks the staged paths against the two requested files. Git Credential Manager listed two accounts, so the repository owner needed confirmation before publishing.
+
+---
+
+## Decisions I made myself
+
+- I chose one stable operation ID per accepted call and reuse it across retries and restarts. Each stub commits the simulated action and its result in one transaction. A repeat request with the same operation ID returns the stored result without repeating the action. If a tool lacks that guarantee and an interruption leaves the outcome ambiguous, the call ends in `failed` with `outcome_unknown`. The gateway never automatically replays that call.
