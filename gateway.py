@@ -21,18 +21,14 @@ from starlette.concurrency import run_in_threadpool
 
 import approvals
 import audit
+import request_logs
 import tool_control
 import tool_filters
 from database import connect_db
+from demo_tools import DEMO_SCHEMA, DEMO_TOOLS
 from settings import settings
 
 
-DEMO_SCHEMA = {
-    "type": "object",
-    "properties": {"reference": {"type": "string", "minLength": 1}},
-    "required": ["reference"],
-    "additionalProperties": False,
-}
 STUB_INVOKE_URL = f"{settings.stub_url.rstrip('/')}/invoke"
 ATTEMPT_DENIALS = {
     "tool_busy": (503, "The tool has reached its concurrency limit."),
@@ -49,6 +45,7 @@ class CallClaim:
     connection: psycopg.Connection | None = None
     attempts: int | None = 0
     filters: dict | None = None
+    request_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -79,13 +76,6 @@ async def lifespan(app: FastAPI):
                 input_schema jsonb NOT NULL
             )
         """)
-        connection.execute(
-            """
-            INSERT INTO tools (name, url, input_schema) VALUES (%s, %s, %s)
-            ON CONFLICT (name) DO NOTHING
-            """,
-            ("demo", STUB_INVOKE_URL, Jsonb(DEMO_SCHEMA)),
-        )
         connection.execute("""
             CREATE TABLE IF NOT EXISTS tool_permissions (
                 agent_id text NOT NULL,
@@ -103,10 +93,6 @@ async def lifespan(app: FastAPI):
         connection.execute("""
             CREATE INDEX IF NOT EXISTS tool_admissions_window
             ON tool_admissions (agent_id, tool_name, admitted_at)
-        """)
-        connection.execute("""
-            INSERT INTO tool_permissions (agent_id, tool_name) VALUES ('agent-demo', 'demo')
-            ON CONFLICT (agent_id, tool_name) DO NOTHING
         """)
         connection.execute("""
             CREATE TABLE IF NOT EXISTS tool_calls (
@@ -134,6 +120,7 @@ async def lifespan(app: FastAPI):
         audit.initialize(connection)
         tool_control.initialize(connection)
         approvals.initialize(connection)
+        seed_demo_tools(connection)
     async with httpx.AsyncClient(timeout=settings.tool_timeout_seconds) as client:
         app.state.tool_client = client
         await run_in_threadpool(expire_due_approvals)
@@ -147,15 +134,34 @@ async def lifespan(app: FastAPI):
                 await expiry_task
 
 
+def seed_demo_tools(connection):
+    for name, spec in DEMO_TOOLS.items():
+        filters = Jsonb(spec["filters"]) if "filters" in spec else None
+        risk = spec.get("risk_level")
+        connection.execute(
+            """
+            INSERT INTO tools (name, url, input_schema, concurrency_limit, filters, risk_level)
+            VALUES (%s, %s, %s, %s, %s, %s) ON CONFLICT (name) DO NOTHING
+            """,
+            (name, STUB_INVOKE_URL, Jsonb(spec["input_schema"]), spec.get("concurrency_limit"), filters, risk),
+        )
+        connection.execute(
+            """
+            INSERT INTO tool_permissions (agent_id, tool_name)
+            SELECT 'agent-demo', name FROM tools WHERE name = %s AND url = %s
+                AND filters IS NOT DISTINCT FROM %s AND risk_level IS NOT DISTINCT FROM %s
+            ON CONFLICT (agent_id, tool_name) DO NOTHING
+            """,
+            (name, STUB_INVOKE_URL, filters, risk),
+        )
+
+
 app = FastAPI(title="Tool Gateway", lifespan=lifespan)
 
 
 @app.middleware("http")
-async def add_request_id(request: Request, call_next):
-    request.state.request_id = uuid4().hex
-    response = await call_next(request)
-    response.headers["X-Request-ID"] = request.state.request_id
-    return response
+async def log_gateway_request(request: Request, call_next):
+    return await request_logs.http_request(request, call_next, "gateway")
 
 
 @app.get("/health")
@@ -318,7 +324,7 @@ async def run_tool(
     except tool_filters.FilterBlock as block:
         return await deny_call(request_details, filter_response(block), filter_event=block.audit_event())
     claim = await run_in_threadpool(
-        claim_call, agent_id, idempotency_key, tool_name, canonical_input, tool, policy
+        claim_call, agent_id, idempotency_key, tool_name, canonical_input, tool, policy, request.state.request_id
     )
     if isinstance(claim, CallDenial):
         return await deny_call(request_details, claim.response, claim.operation_id)
@@ -444,7 +450,7 @@ def record_approval_decision(operation_id, actor, decision, request_id):
             connection.execute("SELECT pg_advisory_lock(hashtextextended(%s, 0))", (operation_id,))
             approvals.record_decision(connection, row, "approved", actor, request_id)
         owned = True
-        claim = CallClaim(operation_id, row["dispatch_url"], connection, filters=row["filter_config"])
+        claim = CallClaim(operation_id, row["dispatch_url"], connection, filters=row["filter_config"], request_id=request_id)
         return claim, row["tool_name"], row["canonical_input"]
     finally:
         if not owned:
@@ -480,7 +486,7 @@ def read_tool(tool_name):
         ).fetchone()
 
 
-def claim_call(agent_id: str, key: str, tool_name: str, canonical_input: str, tool: dict, policy: dict):
+def claim_call(agent_id: str, key: str, tool_name: str, canonical_input: str, tool: dict, policy: dict, request_id: str):
     connection = None
     owned = False
     try:
@@ -547,7 +553,7 @@ def claim_call(agent_id: str, key: str, tool_name: str, canonical_input: str, to
             # Hold ownership across the admission commit and all outbound attempts.
             connection.execute("SELECT pg_advisory_lock(hashtextextended(%s, 0))", (operation_id,))
         owned = True
-        return CallClaim(operation_id, tool["url"], connection, filters=policy)
+        return CallClaim(operation_id, tool["url"], connection, filters=policy, request_id=request_id)
     except psycopg.Error:
         return CallDenial(error_response(503, "service_unavailable", "The gateway could not check admission."))
     finally:
@@ -661,7 +667,8 @@ def claim_recovery(operation_id):
                 (operation_id,),
             ).fetchone()
         if row is not None:
-            call = CallClaim(operation_id, row["dispatch_url"], connection, row["attempt_count"], row["filter_config"])
+            call = CallClaim(operation_id, row["dispatch_url"], connection, row["attempt_count"],
+                             row["filter_config"], request_id=uuid4().hex)
             return call, row["tool_name"], row["canonical_input"]
     finally:
         if call is None:
@@ -761,7 +768,7 @@ async def dispatch(client, claim, tool_name, tool_input):
     operation_id = claim.operation_id
     url = claim.dispatch_url
     replay_safe = url == STUB_INVOKE_URL
-    headers = {"X-Operation-ID": operation_id, "Content-Type": "application/json"}
+    headers = {"X-Operation-ID": operation_id, "Content-Type": "application/json", "X-Request-ID": claim.request_id}
     body = json.dumps({"tool": tool_name, "input": tool_input}, sort_keys=True).encode()
     delay = settings.tool_retry_base_seconds
     ambiguous = claim.attempts > 0
@@ -780,11 +787,16 @@ async def dispatch(client, claim, tool_name, tool_input):
             break
         timed_out = False
         healthy = None
+        upstream_status = None
+        upstream_latency = None
+        started = monotonic()
         try:
             async with timeout(settings.tool_timeout_seconds):
                 async with client.stream("POST", url, content=body, headers=headers) as response:
+                    upstream_status = response.status_code
                     if response.is_success:
                         payload = await tool_filters.read_output(response, claim.filters)
+            upstream_latency = request_logs.latency_ms(started)
             if response.is_success:
                 result = tool_success(operation_id, payload, claim.filters)
                 healthy = True
@@ -815,7 +827,16 @@ async def dispatch(client, claim, tool_name, tool_input):
             healthy = False
             ambiguous = True
         finally:
-            await run_in_threadpool(tool_control.finish, claim.connection, permit, healthy)
+            if upstream_latency is None:
+                upstream_latency = request_logs.latency_ms(started)
+            try:
+                await run_in_threadpool(tool_control.finish, claim.connection, permit, healthy)
+            finally:
+                request_logs.emit(
+                    "tool_attempt", service="gateway", request_id=claim.request_id, operation_id=operation_id,
+                    tool=tool_name, attempt=attempt + 1, upstream_status=upstream_status,
+                    latency_ms=upstream_latency, timed_out=timed_out,
+                )
 
         if attempt + 1 == settings.tool_max_attempts or (ambiguous and not replay_safe):
             break
@@ -875,7 +896,10 @@ async def read_stub_result(client, claim):
     successful_lookup = False
     try:
         async with timeout(settings.tool_timeout_seconds):
-            async with client.stream("GET", urljoin(claim.dispatch_url, f"/operations/{operation_id}")) as response:
+            async with client.stream(
+                "GET", urljoin(claim.dispatch_url, f"/operations/{operation_id}"),
+                headers={"X-Request-ID": claim.request_id},
+            ) as response:
                 successful_lookup = response.is_success
                 if successful_lookup or response.status_code == 404:
                     result = await tool_filters.read_output(response, claim.filters, envelope=True)

@@ -4,7 +4,9 @@
 !approvals.py
 !audit.py
 !database.py
+!demo_tools.py
 !gateway.py
+!request_logs.py
 !settings.py
 !stub.py
 !tool_control.py

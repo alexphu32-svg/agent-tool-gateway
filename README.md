@@ -54,7 +54,7 @@ Keep this to about 20–30 minutes. Time is tight.
 
 ## How to run
 
-From this directory with Docker Desktop running, start FastAPI, Postgres, and the HTTP stub:
+From this directory with Docker Desktop running, start FastAPI, Postgres, and the shared HTTP stub service:
 
 ```sh
 docker compose up --build --wait
@@ -70,7 +70,39 @@ With the stack running, execute the smoke test:
 docker compose exec -T gateway python -m unittest discover -s tests
 ```
 
-The smoke test checks gateway health and the stub over HTTP. The tool-call tests use the default quota and retry settings. They cover registration, schema and permission denials, concurrent admission, quota persistence across a gateway restart, idempotent replays and conflicts, and scripted retry and timeout outcomes.
+The smoke tests check gateway health, call all five named stubs, and verify request ID and tool latency logging. The tool-call tests use the default quota and retry settings. They cover registration, schema and permission denials, concurrent admission, quota persistence across a gateway restart, idempotent replays and conflicts, and scripted retry and timeout outcomes.
+
+## Demo calls
+
+Compose seeds `slow`, `flaky`, `personal-data`, `hostile`, and `destructive` and grants `agent-demo` permission to call them. All five run in the same `stub` service. The existing `demo` tool is also available.
+
+From PowerShell, with Compose running:
+
+```powershell
+$gateway = 'http://localhost:8000'
+
+function Invoke-DemoTool($Name, $Payload) {
+    $headers = @{
+        'X-Agent-ID' = 'agent-demo'
+        'Idempotency-Key' = [guid]::NewGuid().ToString('N')
+    }
+    Invoke-RestMethod -Uri "$gateway/tools/$Name/calls" -Method Post -Headers $headers `
+        -ContentType 'application/json' -Body ($Payload | ConvertTo-Json -Depth 10 -Compress)
+}
+
+Invoke-DemoTool slow @{ reference = 'slow-demo'; delay_seconds = 0.25 }
+Invoke-DemoTool flaky @{ reference = 'flaky-demo'; failure_rate = 0 }
+Invoke-DemoTool personal-data @{ reference = 'contact-demo' }
+Invoke-DemoTool hostile @{ url = 'https://8.8.8.8/example'; mode = 'safe' }
+
+$pending = Invoke-DemoTool destructive @{ reference = 'record-demo' }
+Invoke-RestMethod -Uri "$gateway/approvals/$($pending.operation_id)" -Method Post `
+    -Headers @{ 'X-Agent-ID' = 'approver-demo' } -ContentType 'application/json' -Body '{"decision":"approve"}'
+```
+
+Omit `delay_seconds` to demonstrate variable latency from one to ten seconds. With the default two-second deadline, a slow call can time out. Omit `failure_rate` for a 30% failure probability per unscripted attempt, or set it to `1` to force transient failures. For `hostile`, use `injection`, `oversized`, or `wrong_shape` to exercise output blocking. The hostile stub processes the URL as fixture data and makes no outbound fetch. The destructive call returns `pending_approval` before the separately seeded approver authorizes a simulated deletion.
+
+See [API.md](docs/API.md#tool-contract) for the tool contract and test controls. To view JSON request and tool-attempt records, run `docker compose logs --no-log-prefix gateway stub`.
 
 ## What you hand in at the end
 

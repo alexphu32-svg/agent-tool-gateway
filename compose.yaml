@@ -46,7 +46,7 @@ services:
 
   stub:
     build: .
-    command: ["python", "-m", "uvicorn", "stub:app", "--host", "0.0.0.0", "--port", "8000"]
+    command: ["python", "-m", "uvicorn", "stub:app", "--host", "0.0.0.0", "--port", "8000", "--no-access-log"]
     environment:
       POSTGRES_HOST: ${POSTGRES_HOST:-db}
       POSTGRES_PORT: ${POSTGRES_PORT:-5432}

@@ -1,6 +1,6 @@
 # API specification
 
-The gateway supports `GET /health`, `POST /tools`, `GET /tools`, `POST /tools/{name}/calls`, `POST /approvals/{operation_id}`, and `GET /audit/verify`. On startup, it seeds `demo`, grants `agent-demo` permission to use it, seeds `approver-demo` as an approver, and recovers interrupted calls. Calls require both headers and pass schema and policy checks. Postgres stores the agent-scoped key, dispatch intent, and terminal response. The gateway retries transient failures for the configured replay-safe stub and can recover its committed result at startup or at the attempt limit.
+The gateway supports `GET /health`, `POST /tools`, `GET /tools`, `POST /tools/{name}/calls`, `POST /approvals/{operation_id}`, and `GET /audit/verify`. On startup, it seeds `demo`, `slow`, `flaky`, `personal-data`, `hostile`, and `destructive`, grants `agent-demo` permission to call the seeded stubs, seeds `approver-demo` as an approver, and recovers interrupted calls. Calls require both headers and pass schema and policy checks. Postgres stores the agent-scoped key, dispatch intent, and terminal response. The gateway retries transient failures for the configured replay-safe stub and can recover its committed result at startup or at the attempt limit.
 
 ## Gateway API
 
@@ -165,15 +165,28 @@ A Postgres row lock on the chain head serializes appends. Each record hashes its
 
 ## Tool contract
 
+All named stubs share the same Compose service and execution URL, `http://stub:8000/invoke`. The `tool` field selects behavior. [README.md](../README.md#demo-calls) has runnable gateway requests.
+
+| Name | Input | Behavior |
+| --- | --- | --- |
+| `slow` | `reference`, optional `delay_seconds` from 0 to 10 | Waits 1–10 seconds by default, with the default delay derived from the operation ID. Its gateway cap is five. |
+| `flaky` | `reference`, optional `failure_rate` from 0 to 1 | Returns a pre-execution `503` on 30% of unscripted attempts by default. The override supports deterministic demonstrations. |
+| `personal-data` | `reference` | Returns a fictional name, email, and phone number. The gateway masks the email and phone. |
+| `hostile` | `url`, optional `reference` and `mode` | Selects `safe`, `injection`, `oversized`, or `wrong_shape`. Omit `mode` for a selection based on the operation ID. The gateway checks URLs and validates output. The stub never fetches the URL. |
+| `destructive` | `reference` | Records a simulated deletion and returns `status: "deleted"` after the gateway approval flow. |
+
+The existing stub test endpoints control named tools by reference. Use `PUT /_test/scripts/{reference}` with an array of steps such as `["unavailable", "success"]`, `PUT /_test/held-references/{reference}` to pause an execution before it applies, and `DELETE` on either route to release it. For `hostile`, its URL is the control key when `reference` is omitted. `GET /_test/request-count` reports execution and lookup totals. These endpoints are on the internal stub service.
+
 ### Execute
 
-The gateway sends the operation ID, tool name, and canonical input to the registered execution URL. It uses the same operation ID for every execution attempt and recovery replay. The original client key stays at the gateway.
+The gateway sends the operation ID, tool name, and canonical input to the registered execution URL. It uses the same operation ID for every execution attempt and recovery replay. It forwards the gateway request ID as `X-Request-ID` on execution requests and lookups. Startup recovery generates a request ID for each recovered operation. The original client key stays at the gateway.
 
 ```http
 POST /invoke HTTP/1.1
 Host: stub:8000
 Content-Type: application/json
 X-Operation-ID: op_7f03
+X-Request-ID: 226b2cc28833427091c363b31a3054ac
 
 {"tool":"demo","input":{"reference":"example-123"}}
 ```
@@ -201,6 +214,10 @@ A committed result returns `200`. `404 result_not_found` means no committed resu
 
 Stub errors use the same `{"error":{"code":"…","message":"…"}}` envelope without gateway operation state.
 
+### Request logs
+
+Gateway and stub requests emit JSON `http_request` records with a request ID, route template, HTTP status, and `latency_ms`. The gateway emits a JSON `tool_attempt` record for each outbound execution attempt, including retries. It has the request ID, operation ID, tool name, attempt number, upstream HTTP status when available, timeout flag, and attempt latency in milliseconds. These logs omit request and result bodies, idempotency keys, query strings, and identity headers.
+
 ## Changelog
 
 - 2026-12-14 — Initial draft covering synchronous execution, agent-scoped idempotency, HTTP errors, stub execution and recovery lookup, and separate terminal, denial, and replay audit events.
@@ -214,3 +231,4 @@ Stub errors use the same `{"error":{"code":"…","message":"…"}}` envelope wit
 - 2026-12-14 — Added per-tool execution caps and a shared circuit breaker for initial attempts, retries, and recovery resends.
 - 2026-12-14 — Added configurable input and output filters, fail-closed outcomes, and audit metadata for blocks and masking.
 - 2026-12-14 — Added durable approval for destructive calls using a separately seeded approver, with audited decisions and expiry.
+- 2026-12-14 — Seeded five named demo stubs in the shared service and added correlated JSON request and per-tool attempt logs.

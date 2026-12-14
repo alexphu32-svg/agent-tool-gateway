@@ -104,10 +104,11 @@ def terminal_audit_events(operation_id):
 
 
 @contextmanager
-def running_gateway(port, **settings_overrides):
+def running_gateway(port, *, stdout=subprocess.DEVNULL, **settings_overrides):
     process = subprocess.Popen(
-        [sys.executable, "-m", "uvicorn", "gateway:app", "--port", str(port), "--log-level", "warning"],
+        [sys.executable, "-m", "uvicorn", "gateway:app", "--port", str(port), "--log-level", "warning", "--no-access-log"],
         env={**environ, **settings_overrides},
+        stdout=stdout,
     )
     base_url = f"http://127.0.0.1:{port}"
     try:

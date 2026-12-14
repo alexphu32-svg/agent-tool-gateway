@@ -326,6 +326,30 @@ The staged paths cover the approval implementation, Compose and image configurat
 
 ---
 
+## Entry 27
+
+**What I asked for**
+
+Make the five required stubs callable after Compose startup using the existing shared service and test controls. Add JSON request logs with request IDs and per-tool latency, document the demo calls, and run the full suite.
+
+**What we checked**
+
+All 42 Compose tests passed. The smoke tests called `slow`, `flaky`, `personal-data`, `hostile`, and `destructive` by name as `agent-demo`. They verified a scripted flaky retry, masked personal data, blocked hostile output, and one simulated deletion after approval. The log smoke test matched the response request ID to the gateway request record and the tool's latency record. A separate check of live Compose logs matched the gateway and stub request IDs and per-attempt latency records for all five names. The README documents the demo calls and the API reference documents the existing shared test controls.
+
+---
+
+## Entry 28
+
+**What I asked for**
+
+Log and commit the seeded demo tools, structured request logs, tests, and documentation. Keep unrelated files out and report the commit hash.
+
+**What we checked**
+
+The staged sources match the Compose image that passed all 42 tests. The commit includes the seeded tools, shared stub behaviors, request and latency logs, smoke tests, and demo documentation. The separate approval and URL decision notes remain in the working copy. The brief archives, duplicate brief, and local metadata stay outside the commit.
+
+---
+
 ## Decisions I made myself
 
 - I chose one stable operation ID per accepted call and reuse it across retries and restarts. Each stub commits the simulated action and its result in one transaction. A repeat request with the same operation ID returns the stored result without repeating the action. If a tool lacks that guarantee and an interruption leaves the outcome ambiguous, the call ends in `failed` with `outcome_unknown`. The gateway never automatically replays that call.
