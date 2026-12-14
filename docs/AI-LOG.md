@@ -629,6 +629,25 @@ All 56 Compose tests passed in 169.402 seconds. The audit chain verified as `ok`
 
 ---
 
+## Entry 44
+
+**What I asked for**
+
+Add exact Compose tests for build-spec checks 3, 4, 16, and 20 using the existing stub controls. Run the full suite, update the test map, and commit.
+
+**Regression cases**
+
+- Check 3 scripts three initial failures across ten calls to the named flaky tool. The test checks the retry intervals, stable operation IDs, durable terminal results, and the persisted stub effects.
+- Check 4 holds a named slow call through its deadline. A fast call completes while the slow request is pending, and the slow attempt records a timeout and a terminal result.
+- Check 16 kills only the gateway while a background call with a webhook has committed at the stub and is still waiting to respond. Recovery completes the same operation with one execution and one lookup. The test receiver first returns 503 and then 204, and the two deliveries carry the same ID and body.
+- Check 20 deletes the newest three audit rows in one transaction after verifying the chain. The verifier reports the first missing sequence and the test restores all three rows.
+
+**What we checked**
+
+All 60 tests passed in the isolated Compose suite in 195.242 seconds. The audit chain verified as `ok` after the test restored the deleted rows. I added the numbered test map to `DESIGN.md` and removed the isolated Compose project and its Postgres volume.
+
+---
+
 ## Decisions I made myself
 
 - I chose one stable operation ID per accepted call and reuse it across retries and restarts. Each stub commits the simulated action and its result in one transaction. A repeat request with the same operation ID returns the stored result without repeating the action. If a tool lacks that guarantee and an interruption leaves the outcome ambiguous, the call ends in `failed` with `outcome_unknown`. The gateway never automatically replays that call.
