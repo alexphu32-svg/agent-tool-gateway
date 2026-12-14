@@ -302,6 +302,30 @@ All six focused filter tests passed in Compose. The URL guard test verifies that
 
 ---
 
+## Entry 25
+
+**What I asked for**
+
+Build the destructive-tool approval flow with a separately seeded approver using the existing identity header. Test self-approval denial, expiry, and one execution after valid approval. Record Balaji's approval of the identity setup and the verified URL guard coverage.
+
+**What we checked**
+
+Balaji approved using `X-Agent-ID` for both the requesting agent and the separately seeded `approver-demo` identity in the local demo. The Compose tests verify that a requester with the approver role still cannot approve their own operation, an expired or rejected call sends zero execution requests, and two concurrent approval requests lead to one execution and one terminal outcome. The URL guard test verifies URL-valued strings in nested JSON. Free-text URL coverage remains unconfirmed. All 40 Compose tests passed.
+
+---
+
+## Entry 26
+
+**What I asked for**
+
+Log and commit the tested approval code, tests, and documentation. Keep unrelated files out and report the commit hash.
+
+**What we checked**
+
+The staged paths cover the approval implementation, Compose and image configuration, approval tests, the requested nested-JSON URL regression, and the API, design, and AI-log updates. The approval and URL test sources match the image used for the passing 40-test Compose run. The brief archives, duplicate brief, and local metadata remain outside the commit.
+
+---
+
 ## Decisions I made myself
 
 - I chose one stable operation ID per accepted call and reuse it across retries and restarts. Each stub commits the simulated action and its result in one transaction. A repeat request with the same operation ID returns the stored result without repeating the action. If a tool lacks that guarantee and an interruption leaves the outcome ambiguous, the call ends in `failed` with `outcome_unknown`. The gateway never automatically replays that call.

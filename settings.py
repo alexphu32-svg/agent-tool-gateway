@@ -19,6 +19,7 @@ class Settings:
     tool_breaker_failure_threshold: int = int(getenv("TOOL_BREAKER_FAILURE_THRESHOLD", "10"))
     tool_breaker_cooldown_seconds: float = float(getenv("TOOL_BREAKER_COOLDOWN_SECONDS", "10"))
     rate_limit_per_minute: int = int(getenv("RATE_LIMIT_PER_MINUTE", "10"))
+    approval_ttl_seconds: int = int(getenv("APPROVAL_TTL_SECONDS", "300"))
 
 
 settings = Settings()
@@ -36,3 +37,5 @@ if not isfinite(settings.tool_breaker_cooldown_seconds) or settings.tool_breaker
     raise ValueError("TOOL_BREAKER_COOLDOWN_SECONDS must be finite and greater than zero.")
 if settings.rate_limit_per_minute < 1:
     raise ValueError("RATE_LIMIT_PER_MINUTE must be at least 1.")
+if not 0 < settings.approval_ttl_seconds <= 2_147_483_647:
+    raise ValueError("APPROVAL_TTL_SECONDS must be a positive Postgres integer.")

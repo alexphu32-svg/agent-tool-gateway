@@ -30,9 +30,9 @@ OUTPUT_SCHEMA = {
 
 
 class ToolFilterTest(unittest.TestCase):
-    def register_tool(self, filters):
+    def register_tool(self, filters, schema=DEMO_SCHEMA):
         tool, agent = f"filters-{uuid4().hex}", f"filter-agent-{uuid4().hex}"
-        registration = {"name": tool, "url": STUB_INVOKE_URL, "input_schema": DEMO_SCHEMA, "filters": filters}
+        registration = {"name": tool, "url": STUB_INVOKE_URL, "input_schema": schema, "filters": filters}
         self.addCleanup(remove_test_tool, tool)
         status, _, body = request_json(registration_request(registration))
         self.assertEqual((status, body), (201, registration))
@@ -80,6 +80,17 @@ class ToolFilterTest(unittest.TestCase):
             with self.assertRaises(tool_filters.FilterBlock) as block:
                 asyncio.run(tool_filters.check_input({"url": "https://example.test/path"}, {"url_guard": True}))
         self.assertEqual(block.exception.reason, "url_not_public")
+
+    def test_url_guard_blocks_url_valued_strings_in_nested_json(self):
+        tool, agent = self.register_tool({"url_guard": True}, {"type": "object"})
+        before = request_count()
+        tool_input = {"payload": {"items": [{"target_url": "http://169.254.169.254/path"}]}}
+        status, headers, body = request_json(demo_call(tool_input, agent, tool=tool))
+        self.assertEqual((status, body["error"]["code"]), (403, "input_blocked"))
+        self.assert_filter_event(
+            agent, "request_denied", "url_guard", "blocked", "url_not_public", request_id=headers["X-Request-ID"],
+        )
+        self.assertEqual(request_count(), before)
 
     def test_masking_applies_to_the_live_and_recovered_result_before_storage_and_replay(self):
         tool, agent = self.register_tool({"mask_personal_data": True})

@@ -1,8 +1,9 @@
 import json
-from asyncio import sleep, timeout
-from contextlib import asynccontextmanager
+from asyncio import CancelledError, create_task, sleep, timeout
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, replace
 from datetime import timedelta
+from logging import getLogger
 from math import ceil
 from time import monotonic
 from urllib.parse import urljoin, urlsplit
@@ -18,6 +19,7 @@ from referencing import Registry
 from referencing.exceptions import Unresolvable
 from starlette.concurrency import run_in_threadpool
 
+import approvals
 import audit
 import tool_control
 import tool_filters
@@ -37,6 +39,7 @@ ATTEMPT_DENIALS = {
     "circuit_open": (503, "The tool circuit is open."),
     "tool_not_found": (404, "The requested tool is not registered."),
 }
+logger = getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -130,10 +133,18 @@ async def lifespan(app: FastAPI):
         """)
         audit.initialize(connection)
         tool_control.initialize(connection)
+        approvals.initialize(connection)
     async with httpx.AsyncClient(timeout=settings.tool_timeout_seconds) as client:
         app.state.tool_client = client
+        await run_in_threadpool(expire_due_approvals)
         await recover_interrupted_calls(client)
-        yield
+        expiry_task = create_task(sweep_approval_expiry())
+        try:
+            yield
+        finally:
+            expiry_task.cancel()
+            with suppress(CancelledError):
+                await expiry_task
 
 
 app = FastAPI(title="Tool Gateway", lifespan=lifespan)
@@ -181,7 +192,7 @@ def list_tools():
     try:
         with connect_db() as connection:
             tools = connection.execute(
-                "SELECT name, url, input_schema, concurrency_limit, filters FROM tools ORDER BY name"
+                "SELECT name, url, input_schema, concurrency_limit, filters, risk_level FROM tools ORDER BY name"
             ).fetchall()
     except psycopg.Error:
         return error_response(503, "service_unavailable", "The tool registry is unavailable.")
@@ -189,7 +200,7 @@ def list_tools():
 
 
 def registered_tool(row):
-    for optional in ("concurrency_limit", "filters"):
+    for optional in ("concurrency_limit", "filters", "risk_level"):
         if row[optional] is None:
             del row[optional]
     return row
@@ -239,20 +250,24 @@ async def register_tool(request: Request):
             filters = tool_filters.validate_config(registration["filters"])
         except ValueError as error:
             return error_response(422, "invalid_registration", str(error))
+    risk_level = registration.get("risk_level")
+    if "risk_level" in registration and risk_level not in approvals.RISK_LEVELS:
+        return error_response(422, "invalid_registration", "risk_level must be read, write, or destructive.")
 
-    return await run_in_threadpool(insert_tool, name, url, schema, limit, filters)
+    return await run_in_threadpool(insert_tool, name, url, schema, limit, filters, risk_level)
 
 
-def insert_tool(name, url, schema, limit, filters):
+def insert_tool(name, url, schema, limit, filters, risk_level):
     try:
         with connect_db() as connection:
             tool = connection.execute(
                 """
-                INSERT INTO tools (name, url, input_schema, concurrency_limit, filters) VALUES (%s, %s, %s, %s, %s)
+                INSERT INTO tools (name, url, input_schema, concurrency_limit, filters, risk_level)
+                VALUES (%s, %s, %s, %s, %s, %s)
                 ON CONFLICT (name) DO NOTHING
-                RETURNING name, url, input_schema, concurrency_limit, filters
+                RETURNING name, url, input_schema, concurrency_limit, filters, risk_level
                 """,
-                (name, url, Jsonb(schema), limit, Jsonb(filters) if filters is not None else None),
+                (name, url, Jsonb(schema), limit, Jsonb(filters) if filters is not None else None, risk_level),
             ).fetchone()
     except (psycopg.DataError, UnicodeError):
         return error_response(422, "invalid_registration", "The registry cannot store this registration.")
@@ -303,7 +318,7 @@ async def run_tool(
     except tool_filters.FilterBlock as block:
         return await deny_call(request_details, filter_response(block), filter_event=block.audit_event())
     claim = await run_in_threadpool(
-        claim_call, agent_id, idempotency_key, tool_name, canonical_input, tool["url"], policy
+        claim_call, agent_id, idempotency_key, tool_name, canonical_input, tool, policy
     )
     if isinstance(claim, CallDenial):
         return await deny_call(request_details, claim.response, claim.operation_id)
@@ -316,6 +331,8 @@ async def run_tool(
         if claim.response is not None:
             return claim.response
         return await wait_for_result(claim.operation_id)
+    if isinstance(claim, Response):
+        return claim
     try:
         outcome = await dispatch(request.app.state.tool_client, claim, tool_name, tool_input)
         return await run_in_threadpool(store_result, claim, outcome)
@@ -323,6 +340,115 @@ async def run_tool(
         return error_response(503, "service_unavailable", "The gateway could not persist the tool call.")
     finally:
         claim.connection.close()
+
+
+@app.post("/approvals/{operation_id}")
+async def decide_approval(
+    operation_id: str,
+    request: Request,
+    actor: str | None = Header(default=None, alias="X-Agent-ID"),
+):
+    if not (actor or "").strip():
+        return error_response(400, "invalid_request", "X-Agent-ID is required.")
+    try:
+        body = await request.json()
+    except ValueError:
+        body = None
+    if not isinstance(body, dict) or body.get("decision") not in ("approve", "reject"):
+        return error_response(400, "invalid_request", "Provide a decision of approve or reject.")
+
+    try:
+        decision = await run_in_threadpool(record_approval_decision, operation_id, actor, body["decision"],
+                                           request.state.request_id)
+        if isinstance(decision, Response):
+            return decision
+        claim, tool_name, canonical_input = decision
+        try:
+            result = await dispatch_saved_call(request.app.state.tool_client, claim, tool_name, canonical_input)
+            return await run_in_threadpool(store_result, claim, result)
+        finally:
+            claim.connection.close()
+    except psycopg.Error:
+        return error_response(503, "service_unavailable", "The gateway could not complete the approval request.")
+
+
+def pending_approval(operation_id, expires_at):
+    return JSONResponse({
+        "operation_id": operation_id, "status": "pending_approval", "expires_at": expires_at.isoformat(),
+    }, status_code=202)
+
+
+def approval_elapsed(connection, row):
+    now = connection.execute("SELECT clock_timestamp() AS now").fetchone()["now"]
+    return row["expires_at"] <= now
+
+
+def expire_approval(connection, row, request_id=None):
+    approvals.record_decision(connection, row, "expired", request_id=request_id)
+    claim = CallClaim(row["operation_id"], connection=connection)
+    return store_result(claim, error_response(
+        410, "approval_expired", "The approval window elapsed.", operation_id=claim.operation_id,
+    ))
+
+
+def expire_due_approvals():
+    with connect_db() as connection:
+        for row in approvals.due_approvals(connection):
+            expire_approval(connection, row)
+
+
+async def sweep_approval_expiry():
+    while True:
+        await sleep(1)
+        try:
+            await run_in_threadpool(expire_due_approvals)
+        except psycopg.Error:
+            logger.warning("Approval expiry sweep failed.")
+
+
+def approval_denied(connection, row, actor, request_id, status, reason, message):
+    approvals.log_event(connection, "approval_denied", row, actor=actor, request_id=request_id, reason=reason)
+    return error_response(status, reason, message)
+
+
+def record_approval_decision(operation_id, actor, decision, request_id):
+    connection = connect_db()
+    owned = False
+    try:
+        with connection.transaction():
+            row = approvals.lock_for_decision(connection, operation_id)
+            if row is None:
+                return approval_denied(connection, {"operation_id": operation_id}, actor, request_id,
+                                       404, "approval_not_found", "No approval exists for this operation.")
+            if actor == row["agent_id"]:
+                return approval_denied(connection, row, actor, request_id,
+                                       403, "self_approval", "The requesting agent cannot decide its own approval.")
+            if not approvals.is_approver(connection, actor):
+                return approval_denied(connection, row, actor, request_id,
+                                       403, "approver_required", "This agent is not an approver.")
+            if row["state"] == "expired":
+                approvals.log_event(connection, "approval_denied", row, actor=actor, request_id=request_id,
+                                    reason="approval_expired")
+                return stored_response(row)
+            if row["state"] != "pending":
+                return approval_denied(connection, row, actor, request_id,
+                                       409, "approval_decided", "This approval already has a decision.")
+            if approval_elapsed(connection, row):
+                return expire_approval(connection, row, request_id)
+            if decision == "reject":
+                approvals.record_decision(connection, row, "rejected", actor, request_id)
+                return store_result(CallClaim(operation_id, connection=connection), error_response(
+                    403, "approval_rejected", "The approver rejected the operation.", operation_id=operation_id,
+                ))
+
+            connection.execute("SELECT pg_advisory_lock(hashtextextended(%s, 0))", (operation_id,))
+            approvals.record_decision(connection, row, "approved", actor, request_id)
+        owned = True
+        claim = CallClaim(operation_id, row["dispatch_url"], connection, filters=row["filter_config"])
+        return claim, row["tool_name"], row["canonical_input"]
+    finally:
+        if not owned:
+            connection.close()
 
 
 async def log_request_event(event):
@@ -350,11 +476,11 @@ async def deny_call(request_details, response, operation_id=None, *, filter_even
 def read_tool(tool_name):
     with connect_db() as connection:
         return connection.execute(
-            "SELECT url, input_schema, filters FROM tools WHERE name = %s", (tool_name,)
+            "SELECT url, input_schema, filters, risk_level FROM tools WHERE name = %s", (tool_name,)
         ).fetchone()
 
 
-def claim_call(agent_id: str, key: str, tool_name: str, canonical_input: str, url: str, policy: dict):
+def claim_call(agent_id: str, key: str, tool_name: str, canonical_input: str, tool: dict, policy: dict):
     connection = None
     owned = False
     try:
@@ -380,13 +506,15 @@ def claim_call(agent_id: str, key: str, tool_name: str, canonical_input: str, ur
                 ON CONFLICT (agent_id, idempotency_key) DO NOTHING
                 RETURNING operation_id
                 """,
-                (agent_id, key, tool_name, canonical_input, operation_id, url, Jsonb(policy)),
+                (agent_id, key, tool_name, canonical_input, operation_id, tool["url"], Jsonb(policy)),
             ).fetchone()
             if created is None:
                 saved = connection.execute(
                     """
-                    SELECT tool_name, canonical_input, operation_id, response_status, response_body
-                    FROM tool_calls WHERE agent_id = %s AND idempotency_key = %s
+                    SELECT saved.tool_name, saved.canonical_input, saved.operation_id,
+                           saved.response_status, saved.response_body, approval.state AS approval_state
+                    FROM tool_calls AS saved LEFT JOIN tool_approvals AS approval USING (operation_id)
+                    WHERE saved.agent_id = %s AND saved.idempotency_key = %s
                     """,
                     (agent_id, key),
                 ).fetchone()
@@ -397,16 +525,29 @@ def claim_call(agent_id: str, key: str, tool_name: str, canonical_input: str, ur
                     )
                 if saved["response_status"] is not None:
                     return CallReplay(saved["operation_id"], stored_response(saved))
+                if saved["approval_state"] == "pending":
+                    pending = approvals.lock_for_decision(connection, saved["operation_id"])
+                    if pending["state"] == "pending":
+                        if approval_elapsed(connection, pending):
+                            return CallReplay(saved["operation_id"], expire_approval(connection, pending))
+                        return CallReplay(saved["operation_id"], pending_approval(
+                            pending["operation_id"], pending["expires_at"],
+                        ))
+                    if pending["response_status"] is not None:
+                        return CallReplay(saved["operation_id"], stored_response(pending))
                 return CallReplay(saved["operation_id"])
 
             denial = check_admission(connection, agent_id, tool_name)
             if denial is not None:
                 connection.execute("DELETE FROM tool_calls WHERE operation_id = %s", (operation_id,))
                 return CallDenial(denial)
+            if tool["risk_level"] == "destructive":
+                expires_at = approvals.request_approval(connection, operation_id, agent_id, tool_name)
+                return pending_approval(operation_id, expires_at)
             # Hold ownership across the admission commit and all outbound attempts.
             connection.execute("SELECT pg_advisory_lock(hashtextextended(%s, 0))", (operation_id,))
         owned = True
-        return CallClaim(operation_id, url, connection, filters=policy)
+        return CallClaim(operation_id, tool["url"], connection, filters=policy)
     except psycopg.Error:
         return CallDenial(error_response(503, "service_unavailable", "The gateway could not check admission."))
     finally:
@@ -489,9 +630,11 @@ def reserve_attempt(claim, tool_name):
 def unfinished_operations():
     with connect_db() as connection:
         return [
-            row["operation_id"] for row in connection.execute(
-                "SELECT operation_id FROM tool_calls WHERE response_status IS NULL ORDER BY operation_id"
-            )
+            row["operation_id"] for row in connection.execute("""
+                SELECT saved.operation_id FROM tool_calls AS saved LEFT JOIN tool_approvals USING (operation_id)
+                WHERE saved.response_status IS NULL AND (tool_approvals.state IS NULL OR tool_approvals.state = 'approved')
+                ORDER BY saved.operation_id
+            """)
         ]
 
 
@@ -511,7 +654,9 @@ def claim_recovery(operation_id):
                        COALESCE(saved.filter_config, tools.filters) AS filter_config,
                        COALESCE(saved.dispatch_url, tools.url) AS dispatch_url
                 FROM tool_calls AS saved LEFT JOIN tools ON tools.name = saved.tool_name
+                LEFT JOIN tool_approvals ON tool_approvals.operation_id = saved.operation_id
                 WHERE saved.operation_id = %s AND saved.response_status IS NULL
+                  AND (tool_approvals.state IS NULL OR tool_approvals.state = 'approved')
                 """,
                 (operation_id,),
             ).fetchone()
@@ -549,14 +694,19 @@ async def recover_call(client, claim, tool_name, canonical_input):
         if missing and claim.attempts is not None and claim.attempts < settings.tool_max_attempts:
             can_dispatch = True
     if can_dispatch:
-        tool_input = json.loads(canonical_input)
-        try:
-            tool_filters.check_saved_input(tool_input, claim.filters)
-            await tool_filters.check_input(tool_input, claim.filters)
-        except tool_filters.FilterBlock as block:
-            return blocked_outcome(claim.operation_id, block, ambiguous=bool(claim.attempts))
-        return await dispatch(client, claim, tool_name, tool_input)
+        return await dispatch_saved_call(client, claim, tool_name, canonical_input)
     return unknown_outcome(claim.operation_id)
+
+
+async def dispatch_saved_call(client, claim, tool_name, canonical_input):
+    tool_input = json.loads(canonical_input)
+    try:
+        claim = replace(claim, filters=tool_filters.load_config(claim.filters))
+        tool_filters.check_saved_input(tool_input, claim.filters)
+        await tool_filters.check_input(tool_input, claim.filters)
+    except tool_filters.FilterBlock as block:
+        return blocked_outcome(claim.operation_id, block, ambiguous=bool(claim.attempts))
+    return await dispatch(client, claim, tool_name, tool_input)
 
 
 def validate_input(schema, tool_input):

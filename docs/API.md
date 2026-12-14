@@ -1,6 +1,6 @@
 # API specification
 
-The gateway supports `GET /health`, `POST /tools`, `GET /tools`, `POST /tools/{name}/calls`, and `GET /audit/verify`. On startup, it seeds `demo`, grants `agent-demo` permission to use it, and recovers interrupted calls. Calls require both headers and pass schema and policy checks. Postgres stores the agent-scoped key, dispatch intent, and terminal response. The gateway retries transient failures for the configured replay-safe stub and can recover its committed result at startup or at the attempt limit.
+The gateway supports `GET /health`, `POST /tools`, `GET /tools`, `POST /tools/{name}/calls`, `POST /approvals/{operation_id}`, and `GET /audit/verify`. On startup, it seeds `demo`, grants `agent-demo` permission to use it, seeds `approver-demo` as an approver, and recovers interrupted calls. Calls require both headers and pass schema and policy checks. Postgres stores the agent-scoped key, dispatch intent, and terminal response. The gateway retries transient failures for the configured replay-safe stub and can recover its committed result at startup or at the attempt limit.
 
 ## Gateway API
 
@@ -8,7 +8,7 @@ Base URL for local Compose: `http://localhost:8000`. Request and response bodies
 
 | Header | Where | Meaning |
 | --- | --- | --- |
-| `X-Agent-ID` | Required on tool calls | Agent identity used for permissions, idempotency, and rate limits. Local interview identity by header. Permissions are seeded for the demo. |
+| `X-Agent-ID` | Required on tool calls and approval decisions | Local interview identity by header. Caller permissions and approval membership are stored separately. |
 | `Idempotency-Key` | Required on tool calls | A nonempty, case-sensitive key unique to the agent's logical call. Generate a new key for a new operation. |
 | `Content-Type: application/json` | JSON requests | Use for registration and execution requests. |
 | `X-Request-ID` | Gateway responses | Gateway-generated ID for the HTTP request. Replays get a new request ID while sharing the original operation ID. |
@@ -25,7 +25,7 @@ Postgres responding returns `200 {"status":"ok"}`. A failed database check retur
 
 ### Register and list tools
 
-Register and list tools in Postgres. Registration accepts a nonempty name that fits in one URL path segment, an absolute HTTP or HTTPS execution URL, and a Draft 2020-12 JSON Schema for input. An optional positive integer `concurrency_limit` overrides the gateway default for that tool. An optional `filters` object configures that tool's input and output checks. Calls to newly registered tools require a separate stored permission. The `demo` tool and its `agent-demo` permission are available after startup.
+Register and list tools in Postgres. Registration accepts a nonempty name that fits in one URL path segment, an absolute HTTP or HTTPS execution URL, and a Draft 2020-12 JSON Schema for input. An optional positive integer `concurrency_limit` overrides the gateway default for that tool. An optional `filters` object configures that tool's input and output checks. The optional `risk_level` is `read`, `write`, or `destructive` and defaults to `read` when omitted. Calls to newly registered tools require a separate stored permission. The `demo` tool and its `agent-demo` permission are available after startup.
 
 ```http
 POST /tools HTTP/1.1
@@ -96,6 +96,31 @@ Every execution attempt, including retries and recovery resends, acquires a slot
 The breaker opens after `TOOL_BREAKER_FAILURE_THRESHOLD` consecutive unhealthy outcomes (10 by default) and waits `TOOL_BREAKER_COOLDOWN_SECONDS` (10 seconds by default). Transport failures, timeouts, tool `5xx`, and unusable responses count as unhealthy. A usable success or tool `4xx` resets the failure count. After cooldown, one execution attempt probes the tool across all gateway instances. A healthy probe closes the circuit, and an unhealthy probe starts a new cooldown. The gateway returns `503 circuit_open` to competing attempts during the probe.
 
 Blocked attempts consume zero execution attempts. A cap or breaker rejection after admission is stored under the original key. If an earlier attempt may have committed, the gateway uses a known committed result or stores `outcome_unknown`.
+
+### Approve or reject a destructive call
+
+A permitted call to a `destructive` tool uses the caller's existing admission and returns `202` with the operation ID, `status: "pending_approval"`, and `expires_at`. The approval window is `APPROVAL_TTL_SECONDS` (default `300`). Retrying the same key and input returns the pending state or the stored terminal response. A pending approval remains pending across gateway restarts.
+
+```http
+POST /approvals/op_7f03 HTTP/1.1
+Host: localhost:8000
+Content-Type: application/json
+X-Agent-ID: approver-demo
+
+{"decision":"approve"}
+```
+
+Use `approve` or `reject`. Only stored approvers can decide, and a caller cannot decide their own request even if they are an approver. An approval resumes the original call through its stored input filters and normal execution controls. The approval request returns the terminal result. Concurrent decisions share a Postgres row lock, and a second decision receives `409 approval_decided`.
+
+| HTTP status | Error code | When returned |
+| --- | --- | --- |
+| 403 | `self_approval` | The requester tries to decide their own approval. |
+| 403 | `approver_required` | The decision maker is outside the stored approver list. |
+| 403 | `approval_rejected` | The approver rejects the operation. The gateway stores this terminal response. |
+| 404 | `approval_not_found` | The operation has no approval record. |
+| 410 | `approval_expired` | The approval window ended. The gateway stores this terminal response. |
+
+Expiry is processed by the gateway at startup, during a periodic sweep, and when a decision or replay encounters an elapsed deadline. The gateway audits approval requests, decisions, expiry, and denied decision attempts. Rejection and expiry record a terminal failure with zero execution attempts.
 
 ### Configure tool filters
 
@@ -188,3 +213,4 @@ Stub errors use the same `{"error":{"code":"…","message":"…"}}` envelope wit
 - 2026-12-14 — Added the Postgres audit chain, atomic terminal auditing, separate denial and replay events, and `GET /audit/verify`.
 - 2026-12-14 — Added per-tool execution caps and a shared circuit breaker for initial attempts, retries, and recovery resends.
 - 2026-12-14 — Added configurable input and output filters, fail-closed outcomes, and audit metadata for blocks and masking.
+- 2026-12-14 — Added durable approval for destructive calls using a separately seeded approver, with audited decisions and expiry.

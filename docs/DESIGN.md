@@ -28,6 +28,7 @@ Features 1–6 first. Choices beyond the agreed idempotency and recovery contrac
 ## 6. Safety filters
 
 - Snapshot each tool's configured filters at admission. Check input bytes and nesting before schema validation, then check input URLs and injection before dispatch. Validate output size, schema, and prompt text before masking recognized emails and phone numbers and storing the result. Blocks and masking add fixed audit codes. Pattern checks have false positives and can miss obfuscated text. The URL guard checks DNS answers, and tools that fetch URLs must pin the checked destination and validate every redirect themselves.
+- Verified URL guard coverage for URL-valued strings in nested JSON. Free-text URL coverage remains unconfirmed.
 
 ## 7. Order of checks
 
@@ -35,7 +36,8 @@ Features 1–6 first. Choices beyond the agreed idempotency and recovery contrac
 
 ## 8. Features 9–13
 
-- Extend calls with durable work, a signed webhook outbox, approval state and expiry, and versioned encrypted credentials. Add audit pagination, tail verification, and checkpoints. Measure throughput and gateway latency under load.
+- Destructive calls persist an approval record and deadline in Postgres. `approver-demo` is seeded separately from the requester and uses the existing `X-Agent-ID` header. Balaji approved this identity setup for the local demo. Row locks serialize decisions and expiry. Approval resumes the original operation under its existing execution lock. Rejection and expiry commit a zero-attempt terminal result with their audit events.
+- Extend calls with durable background work, a signed webhook outbox, and versioned encrypted credentials. Add audit pagination, tail verification, and checkpoints. Measure throughput and gateway latency under load.
 
 ## 9. Not building
 
