@@ -23,7 +23,7 @@ Features 1–6 first. Choices beyond the agreed idempotency and recovery contrac
 
 ## 5. Concurrency
 
-- Use expiring per-tool slot leases for crash recovery. Return 503 at capacity. Apply the cap and breaker to every attempt and allow one shared probe after cooldown.
+- Use Postgres session advisory locks for per-tool execution slots. Postgres releases slots on session loss, and the gateway releases them before retry backoff. Return `503 tool_busy` at capacity so slow calls cannot create a gateway queue. Persist the breaker state per tool and use a separate session lock to allow one probe after cooldown. Check both controls before every execution attempt.
 
 ## 6. Safety filters
 

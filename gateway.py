@@ -18,6 +18,7 @@ from psycopg.types.json import Jsonb
 from starlette.concurrency import run_in_threadpool
 
 import audit
+import tool_control
 from database import connect_db
 from settings import settings
 
@@ -29,6 +30,11 @@ DEMO_SCHEMA = {
     "additionalProperties": False,
 }
 STUB_INVOKE_URL = f"{settings.stub_url.rstrip('/')}/invoke"
+ATTEMPT_DENIALS = {
+    "tool_busy": (503, "The tool has reached its concurrency limit."),
+    "circuit_open": (503, "The tool circuit is open."),
+    "tool_not_found": (404, "The requested tool is not registered."),
+}
 
 
 @dataclass(frozen=True)
@@ -110,6 +116,7 @@ async def lifespan(app: FastAPI):
                 ADD COLUMN IF NOT EXISTS admitted_at timestamptz
         """)
         audit.initialize(connection)
+        tool_control.initialize(connection)
     async with httpx.AsyncClient(timeout=settings.tool_timeout_seconds) as client:
         app.state.tool_client = client
         await recover_interrupted_calls(client)
@@ -161,11 +168,17 @@ def list_tools():
     try:
         with connect_db() as connection:
             tools = connection.execute(
-                "SELECT name, url, input_schema FROM tools ORDER BY name"
+                "SELECT name, url, input_schema, concurrency_limit FROM tools ORDER BY name"
             ).fetchall()
     except psycopg.Error:
         return error_response(503, "service_unavailable", "The tool registry is unavailable.")
-    return {"tools": tools}
+    return {"tools": [registered_tool(tool) for tool in tools]}
+
+
+def registered_tool(row):
+    if row["concurrency_limit"] is None:
+        del row["concurrency_limit"]
+    return row
 
 
 @app.post("/tools", status_code=201)
@@ -180,6 +193,7 @@ async def register_tool(request: Request):
     name = registration["name"]
     url = registration["url"]
     schema = registration["input_schema"]
+    limit = registration.get("concurrency_limit")
     if (
         not isinstance(name, str)
         or not name.strip()
@@ -203,20 +217,22 @@ async def register_tool(request: Request):
         Draft202012Validator.check_schema(schema)
     except SchemaError:
         return error_response(422, "invalid_registration", "input_schema must be a valid Draft 2020-12 JSON Schema.")
+    if "concurrency_limit" in registration and (type(limit) is not int or not 0 < limit <= 2_147_483_647):
+        return error_response(422, "invalid_registration", "concurrency_limit must be a positive Postgres integer.")
 
-    return await run_in_threadpool(insert_tool, name, url, schema)
+    return await run_in_threadpool(insert_tool, name, url, schema, limit)
 
 
-def insert_tool(name, url, schema):
+def insert_tool(name, url, schema, limit):
     try:
         with connect_db() as connection:
             tool = connection.execute(
                 """
-                INSERT INTO tools (name, url, input_schema) VALUES (%s, %s, %s)
+                INSERT INTO tools (name, url, input_schema, concurrency_limit) VALUES (%s, %s, %s, %s)
                 ON CONFLICT (name) DO NOTHING
-                RETURNING name, url, input_schema
+                RETURNING name, url, input_schema, concurrency_limit
                 """,
-                (name, url, Jsonb(schema)),
+                (name, url, Jsonb(schema), limit),
             ).fetchone()
     except (psycopg.DataError, UnicodeError):
         return error_response(422, "invalid_registration", "The registry cannot store this registration.")
@@ -224,7 +240,7 @@ def insert_tool(name, url, schema):
         return error_response(503, "service_unavailable", "The tool registry is unavailable.")
     if tool is None:
         return error_response(409, "tool_already_registered", "A tool with this name is already registered.")
-    return tool
+    return registered_tool(tool)
 
 
 @app.post("/tools/{tool_name}/calls")
@@ -418,12 +434,15 @@ def store_result(claim, response):
             })
 
 
-def record_attempt(claim):
+def reserve_attempt(claim, tool_name):
     with claim.connection.transaction():
-        claim.connection.execute(
-            "UPDATE tool_calls SET attempt_count = attempt_count + 1 WHERE operation_id = %s",
-            (claim.operation_id,),
-        )
+        permit = tool_control.reserve(claim.connection, tool_name)
+        if isinstance(permit, tool_control.AttemptPermit):
+            claim.connection.execute(
+                "UPDATE tool_calls SET attempt_count = attempt_count + 1 WHERE operation_id = %s",
+                (claim.operation_id,),
+            )
+        return permit
 
 
 def unfinished_operations():
@@ -542,44 +561,62 @@ async def dispatch(client, claim, tool_name, tool_input):
     body = json.dumps({"tool": tool_name, "input": tool_input}, sort_keys=True).encode()
     delay = settings.tool_retry_base_seconds
     ambiguous = claim.attempts > 0
+    blocked = None
+    timed_out = False
 
     for attempt in range(claim.attempts, settings.tool_max_attempts):
-        await run_in_threadpool(record_attempt, claim)
+        permit = await run_in_threadpool(reserve_attempt, claim, tool_name)
+        if isinstance(permit, str):
+            blocked = permit
+            break
         timed_out = False
+        healthy = None
         try:
             async with timeout(settings.tool_timeout_seconds):
                 response = await client.post(url, content=body, headers=headers)
             if response.is_success:
-                return tool_success(operation_id, response.json())
+                result = tool_success(operation_id, response.json())
+                healthy = True
+                return result
             if response.is_client_error:
+                healthy = True
                 if ambiguous:
                     break
                 return error_response(
                     422, "tool_rejected", "The tool rejected the call.", operation_id=operation_id
                 )
+            healthy = False
             if not (replay_safe and response.headers.get("X-Operation-Not-Applied") == "true"):
                 ambiguous = True
         except (httpx.ConnectTimeout, httpx.PoolTimeout):
+            healthy = False
             timed_out = True
         except httpx.ConnectError:
-            pass
+            healthy = False
         except (TimeoutError, httpx.TimeoutException):
+            healthy = False
             timed_out = True
             ambiguous = True
         except (httpx.RequestError, httpx.InvalidURL, ValueError):
+            healthy = False
             ambiguous = True
+        finally:
+            await run_in_threadpool(tool_control.finish, claim.connection, permit, healthy)
 
         if attempt + 1 == settings.tool_max_attempts or (ambiguous and not replay_safe):
             break
         await sleep(delay)
         delay = min(delay * 2, 5)
 
-    if replay_safe:
+    if replay_safe and (blocked is None or ambiguous):
         committed, _ = await read_stub_result(client, url, operation_id)
         if committed is not None:
             return committed
     if ambiguous:
         return unknown_outcome(operation_id)
+    if blocked is not None:
+        status, message = ATTEMPT_DENIALS[blocked]
+        return error_response(status, blocked, message, operation_id=operation_id)
     if timed_out:
         return error_response(504, "tool_timeout", "The tool request timed out.", operation_id=operation_id)
     return error_response(

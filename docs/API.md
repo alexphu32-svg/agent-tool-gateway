@@ -25,7 +25,7 @@ Postgres responding returns `200 {"status":"ok"}`. A failed database check retur
 
 ### Register and list tools
 
-Register and list tools in Postgres. Registration accepts a nonempty name that fits in one URL path segment, an absolute HTTP or HTTPS execution URL, and a Draft 2020-12 JSON Schema for input. Calls to newly registered tools require a separate stored permission. The `demo` tool and its `agent-demo` permission are available after startup.
+Register and list tools in Postgres. Registration accepts a nonempty name that fits in one URL path segment, an absolute HTTP or HTTPS execution URL, and a Draft 2020-12 JSON Schema for input. An optional positive integer `concurrency_limit` overrides the gateway default for that tool. Calls to newly registered tools require a separate stored permission. The `demo` tool and its `agent-demo` permission are available after startup.
 
 ```http
 POST /tools HTTP/1.1
@@ -85,11 +85,17 @@ A pre-admission denial has no operation ID. A terminal failure of an accepted ca
 | 413 | `input_too_large` | Input exceeds the byte or nesting limit when that filter is enabled. |
 | 422 | `schema_invalid`, `tool_rejected` | Input fails its schema, with the offending field in `error.field`, or the tool returns a permanent 4xx and the accepted call fails without a retry. |
 | 429 | `rate_limited` | An agent/tool pair already admitted ten new calls in the past 60 seconds. |
-| 503 | `tool_busy`, `circuit_open`, `service_unavailable` | No slot is available, the circuit is open, or the gateway cannot complete admission. Cap and breaker responses apply once concurrency controls are built. |
+| 503 | `tool_busy`, `circuit_open`, `service_unavailable` | All execution slots for the tool are in use, the circuit is cooling down or probing, or the gateway cannot complete admission. |
 | 502 | `retries_exhausted`, `outcome_unknown`, `output_blocked` | The retry budget ends after a confirmed non-timeout failure, an attempt may have applied an effect that the gateway could not verify, or an enabled output check blocks the result. |
 | 504 | `tool_timeout` | The attempt budget ends on a timeout and the gateway knows no request applied an effect. |
 
 Every execution attempt has a deadline and uses the same operation ID. The delay before the first retry is `TOOL_RETRY_BASE_SECONDS` and doubles on each retry up to five seconds. `TOOL_MAX_ATTEMPTS` includes the initial attempt. The gateway retries failures before a connection is established and retries ambiguous failures only for the configured stub at `STUB_URL/invoke`. Tool `4xx` ends execution attempts immediately. `outcome_unknown` means an effect may exist. A new key creates a separate operation.
+
+Every execution attempt, including retries and recovery resends, acquires a slot for its tool. The gateway returns `503 tool_busy` at capacity to avoid queueing behind slow calls. The default cap is `TOOL_CONCURRENCY_LIMIT` (20). Postgres releases a gateway's slots when its session ends. The read-only result lookup uses no execution slot.
+
+The breaker opens after `TOOL_BREAKER_FAILURE_THRESHOLD` consecutive unhealthy outcomes (10 by default) and waits `TOOL_BREAKER_COOLDOWN_SECONDS` (10 seconds by default). Transport failures, timeouts, tool `5xx`, and unusable responses count as unhealthy. A usable success or tool `4xx` resets the failure count. After cooldown, one execution attempt probes the tool across all gateway instances. A healthy probe closes the circuit, and an unhealthy probe starts a new cooldown. The gateway returns `503 circuit_open` to competing attempts during the probe.
+
+Blocked attempts consume zero execution attempts. A cap or breaker rejection after admission is stored under the original key. If an earlier attempt may have committed, the gateway uses a known committed result or stores `outcome_unknown`.
 
 ### Verify the audit chain
 
@@ -154,3 +160,4 @@ Stub errors use the same `{"error":{"code":"…","message":"…"}}` envelope wit
 - 2026-12-14 — Added per-attempt deadlines, exponential backoff, and live result recovery from the replay-safe stub.
 - 2026-12-14 — Added startup recovery with durable attempt counts and a result lookup before resending interrupted calls.
 - 2026-12-14 — Added the Postgres audit chain, atomic terminal auditing, separate denial and replay events, and `GET /audit/verify`.
+- 2026-12-14 — Added per-tool execution caps and a shared circuit breaker for initial attempts, retries, and recovery resends.

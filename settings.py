@@ -15,6 +15,9 @@ class Settings:
     tool_timeout_seconds: float = float(getenv("TOOL_TIMEOUT_SECONDS", "2"))
     tool_max_attempts: int = int(getenv("TOOL_MAX_ATTEMPTS", "3"))
     tool_retry_base_seconds: float = float(getenv("TOOL_RETRY_BASE_SECONDS", "0.2"))
+    tool_concurrency_limit: int = int(getenv("TOOL_CONCURRENCY_LIMIT", "20"))
+    tool_breaker_failure_threshold: int = int(getenv("TOOL_BREAKER_FAILURE_THRESHOLD", "10"))
+    tool_breaker_cooldown_seconds: float = float(getenv("TOOL_BREAKER_COOLDOWN_SECONDS", "10"))
     rate_limit_per_minute: int = int(getenv("RATE_LIMIT_PER_MINUTE", "10"))
 
 
@@ -25,5 +28,11 @@ if settings.tool_max_attempts < 1:
     raise ValueError("TOOL_MAX_ATTEMPTS must be at least 1.")
 if not 0 < settings.tool_retry_base_seconds <= 5:
     raise ValueError("TOOL_RETRY_BASE_SECONDS must be greater than zero and at most 5.")
+if not 0 < settings.tool_concurrency_limit <= 2_147_483_647:
+    raise ValueError("TOOL_CONCURRENCY_LIMIT must be a positive Postgres integer.")
+if not 0 < settings.tool_breaker_failure_threshold <= 2_147_483_647:
+    raise ValueError("TOOL_BREAKER_FAILURE_THRESHOLD must be a positive Postgres integer.")
+if not isfinite(settings.tool_breaker_cooldown_seconds) or settings.tool_breaker_cooldown_seconds <= 0:
+    raise ValueError("TOOL_BREAKER_COOLDOWN_SECONDS must be finite and greater than zero.")
 if settings.rate_limit_per_minute < 1:
     raise ValueError("RATE_LIMIT_PER_MINUTE must be at least 1.")

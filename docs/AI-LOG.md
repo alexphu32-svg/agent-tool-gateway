@@ -266,6 +266,18 @@ The audit tests verify the caller, tool, sanitized input, outcome, timezone-awar
 
 ---
 
+## Entry 22
+
+**What I asked for**
+
+Add per-tool concurrency caps and a circuit breaker. Apply both checks to every execution attempt, including retries, and verify the burst limit, crash recovery, and one probe after cooldown.
+
+**What we checked**
+
+All 29 Compose tests passed. A 20-call burst sent five requests to the tool and returned 15 `503 tool_busy` responses. A second gateway saw a slot held by the first, and a fresh call succeeded after the first gateway was killed and restarted. The breaker stopped a retry mid-budget and rejected requests during cooldown. After advancing the stored cooldown timestamp, six callers competed for one probe. Exactly one reached the tool, five received `503 circuit_open`, and a healthy probe closed the circuit. A separate test showed that a retry could not use a slot acquired by another call during backoff.
+
+---
+
 ## Decisions I made myself
 
 - I chose one stable operation ID per accepted call and reuse it across retries and restarts. Each stub commits the simulated action and its result in one transaction. A repeat request with the same operation ID returns the stored result without repeating the action. If a tool lacks that guarantee and an interruption leaves the outcome ambiguous, the call ends in `failed` with `outcome_unknown`. The gateway never automatically replays that call.

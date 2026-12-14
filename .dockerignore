@@ -6,5 +6,6 @@
 !gateway.py
 !settings.py
 !stub.py
+!tool_control.py
 !tests/
 !tests/test_*.py
