@@ -416,10 +416,41 @@ The Compose test submitted a public-literal callback URL and let the production 
 
 ---
 
+## Entry 34
+
+**What I asked for**
+
+Implement encrypted, versioned tool credentials and admin-only rotation. Hold a call across rotation to verify that its retries use the original credential and a new call uses the replacement. Search responses, logs, and audit rows for both fake secrets, then run the full Compose suite.
+
+**What we checked**
+
+All 52 Compose tests passed in 153.632 seconds. The held call sent two attempts with the original credential and the same operation ID. A new call sent one attempt with the replacement while the original was held. The test confirmed that an authorized caller without the credential admin role could not rotate, a missing key prevented execution and rotation, and reflected credentials were blocked. Neither fake token appeared in the captured response headers or bodies, gateway logs, audit event rows, or stored ciphertext.
+
+**Decision**
+
+The gateway uses AES-256-GCM with a 32-byte encryption key supplied through the environment. I used the existing local identity header with a separately seeded credential administrator. The first permitted attempt records the version in the operation record so retries and crash recovery can reuse it. Rotation writes a new version and an audit event containing only metadata.
+
+---
+
+## Entry 35
+
+**What I asked for**
+
+Check the stub logs for both fake credentials, verify that both stored versions are ciphertext, and commit the credential slice after running the full Compose suite.
+
+**What we checked**
+
+The held-call fixture forwarded five credential-bearing requests to an isolated instance of the real stub running inside Compose. Neither fake token appeared in its captured stdout or stderr. Postgres stored both versions as binary ciphertext. Neither stored value contained either plaintext token, and direct AES-GCM decryption authenticated each value with its tool name and version and recovered the matching test token. The live demo webhook receiver is still awaiting confirmation.
+
+The focused credential test passed, followed by all 52 tests in the full Compose suite in 157.401 seconds.
+
+---
+
 ## Decisions I made myself
 
 - I chose one stable operation ID per accepted call and reuse it across retries and restarts. Each stub commits the simulated action and its result in one transaction. A repeat request with the same operation ID returns the stored result without repeating the action. If a tool lacks that guarantee and an interruption leaves the outcome ambiguous, the call ends in `failed` with `outcome_unknown`. The gateway never automatically replays that call.
 - I chose one terminal audit outcome per accepted operation, with separate denial and replay events for individual requests.
 - I chose to seed a separate approver identity and use the existing `X-Agent-ID` header for approval requests. Balaji confirmed this setup.
+- I chose to use the existing `X-Agent-ID` header with the separately seeded `credential-admin-demo` identity for tool credential rotation.
 - I chose to inspect URL-valued strings throughout nested JSON, including arrays. Free-text URL coverage remains unconfirmed.
 - For Feature 12, I chose a verified sequence-and-hash checkpoint that Postgres invalidates on audit-row updates, deletes, and truncation. The verifier checks new rows against the stored append head and publishes the checkpoint only while its revision is current. Pagination pins the filters and sequence ceiling so concurrent appends stay outside pages already in progress.

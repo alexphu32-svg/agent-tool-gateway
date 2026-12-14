@@ -24,6 +24,7 @@ import audit
 import background
 import request_logs
 import tool_control
+import tool_credentials
 import tool_filters
 from database import connect_db
 from demo_tools import DEMO_SCHEMA, DEMO_TOOLS
@@ -36,6 +37,7 @@ ATTEMPT_DENIALS = {
     "tool_busy": (503, "The tool has reached its concurrency limit."),
     "circuit_open": (503, "The tool circuit is open."),
     "tool_not_found": (404, "The requested tool is not registered."),
+    "credential_unavailable": (503, "The tool credential is unavailable."),
 }
 logger = getLogger(__name__)
 
@@ -123,6 +125,7 @@ async def lifespan(app: FastAPI):
         tool_control.initialize(connection)
         approvals.initialize(connection)
         background.initialize(connection)
+        tool_credentials.initialize(connection)
         seed_demo_tools(connection)
     async with httpx.AsyncClient(timeout=settings.tool_timeout_seconds) as client:
         app.state.tool_client = client
@@ -317,6 +320,41 @@ def insert_tool(name, url, schema, limit, filters, risk_level):
     if tool is None:
         return error_response(409, "tool_already_registered", "A tool with this name is already registered.")
     return registered_tool(tool)
+
+
+@app.put("/tools/{tool_name}/credential")
+async def rotate_credential(
+    tool_name: str, request: Request, agent_id: str | None = Header(default=None, alias="X-Agent-ID")
+):
+    if not agent_id or not agent_id.strip():
+        return error_response(403, "forbidden", "Credential rotation requires a credential administrator.")
+    try:
+        body = await request.json()
+    except (ValueError, RecursionError):
+        body = None
+    token = body.get("credential") if isinstance(body, dict) else None
+    return await run_in_threadpool(save_credential, tool_name, agent_id, token, request.state.request_id)
+
+
+def save_credential(tool_name, agent_id, token, request_id):
+    try:
+        with connect_db() as connection:
+            if not tool_credentials.is_admin(connection, agent_id):
+                return error_response(403, "forbidden", "Credential rotation requires a credential administrator.")
+            if not tool_credentials.valid_token(token):
+                return error_response(422, "invalid_credential", "Provide a valid bearer token of at most 4096 characters.")
+            version = tool_credentials.rotate(connection, tool_name, token)
+            if version is None:
+                return error_response(404, "tool_not_found", "The requested tool is not registered.")
+            audit.append_event(connection, {
+                "type": "credential_rotated", "agent_id": agent_id, "tool_name": tool_name,
+                "credential_version": version, "request_id": request_id,
+            })
+    except tool_credentials.CredentialUnavailable:
+        return error_response(503, "credential_unavailable", "The tool credential is unavailable.")
+    except psycopg.Error:
+        return error_response(503, "service_unavailable", "Credential rotation is unavailable.")
+    return {"tool_name": tool_name, "version": version}
 
 
 @app.post("/tools/{tool_name}/calls")
@@ -708,15 +746,26 @@ def store_result(claim, result):
     return response
 
 
-def reserve_attempt(claim, tool_name):
+def reserve_attempt(claim, tool_name, *, first_attempt):
     with claim.connection.transaction():
         permit = tool_control.reserve(claim.connection, tool_name)
-        if isinstance(permit, tool_control.AttemptPermit):
-            claim.connection.execute(
-                "UPDATE tool_calls SET attempt_count = attempt_count + 1 WHERE operation_id = %s",
-                (claim.operation_id,),
+        if isinstance(permit, str):
+            return permit
+        try:
+            version, token = tool_credentials.for_attempt(
+                claim.connection, claim.operation_id, tool_name, first_attempt=first_attempt,
             )
-        return permit
+        except tool_credentials.CredentialUnavailable:
+            tool_control.finish(claim.connection, permit, healthy=None)
+            return "credential_unavailable"
+        claim.connection.execute(
+            """
+            UPDATE tool_calls SET attempt_count = attempt_count + 1, credential_version = %s
+            WHERE operation_id = %s
+            """,
+            (version, claim.operation_id),
+        )
+        return permit, token
 
 
 def unfinished_operations(run_in_background=False):
@@ -828,7 +877,7 @@ async def recover_call(client, claim, tool_name, canonical_input):
         return blocked_outcome(claim.operation_id, block)
     can_dispatch = claim.attempts == 0 and claim.dispatch_url is not None
     if claim.dispatch_url == STUB_INVOKE_URL:
-        committed, missing = await read_stub_result(client, claim)
+        committed, missing = await read_stub_result(client, claim, tool_name, attempted=bool(claim.attempts))
         if committed is not None:
             return committed
         if missing and claim.attempts is not None and claim.attempts < settings.tool_max_attempts:
@@ -914,10 +963,12 @@ async def dispatch(client, claim, tool_name, tool_input):
                 await tool_filters.check_input(tool_input, claim.filters)
             except tool_filters.FilterBlock as block:
                 return blocked_outcome(operation_id, block, ambiguous=ambiguous)
-        permit = await run_in_threadpool(reserve_attempt, claim, tool_name)
-        if isinstance(permit, str):
-            blocked = permit
+        reserved = await run_in_threadpool(reserve_attempt, claim, tool_name, first_attempt=attempt == 0)
+        if isinstance(reserved, str):
+            blocked = reserved
             break
+        permit, token = reserved
+        attempt_headers = {**headers, "Authorization": f"Bearer {token}"} if token is not None else headers
         timed_out = False
         healthy = None
         upstream_status = None
@@ -925,13 +976,13 @@ async def dispatch(client, claim, tool_name, tool_input):
         started = monotonic()
         try:
             async with timeout(settings.tool_timeout_seconds):
-                async with client.stream("POST", url, content=body, headers=headers) as response:
+                async with client.stream("POST", url, content=body, headers=attempt_headers) as response:
                     upstream_status = response.status_code
                     if response.is_success:
                         payload = await tool_filters.read_output(response, claim.filters)
             upstream_latency = request_logs.latency_ms(started)
             if response.is_success:
-                result = tool_success(operation_id, payload, claim.filters)
+                result = tool_success(operation_id, payload, claim.filters, token)
                 healthy = True
                 return result
             if response.is_client_error:
@@ -977,7 +1028,7 @@ async def dispatch(client, claim, tool_name, tool_input):
         delay = min(delay * 2, 5)
 
     if replay_safe and (blocked is None or ambiguous):
-        committed, _ = await read_stub_result(client, claim)
+        committed, _ = await read_stub_result(client, claim, tool_name, attempted=True)
         if committed is not None:
             return committed
     if ambiguous:
@@ -1006,7 +1057,9 @@ def blocked_outcome(operation_id, block, *, ambiguous=False):
     return FilteredOutcome(response, block.audit_event())
 
 
-def tool_success(operation_id, result, policy):
+def tool_success(operation_id, result, policy, token):
+    if token is not None and any(token in value for _, value in tool_filters.strings(result)):
+        raise tool_filters.FilterBlock("tool_credentials", "credential_in_output", 502)
     result, event = tool_filters.check_output(result, policy)
     try:
         response = JSONResponse({"operation_id": operation_id, "status": "succeeded", "result": result})
@@ -1024,14 +1077,23 @@ def unknown_outcome(operation_id):
     )
 
 
-async def read_stub_result(client, claim):
+def read_pinned_token(claim, tool_name):
+    with claim.connection.transaction():
+        return tool_credentials.for_attempt(claim.connection, claim.operation_id, tool_name)[1]
+
+
+async def read_stub_result(client, claim, tool_name, *, attempted):
     operation_id = claim.operation_id
     successful_lookup = False
     try:
+        token = await run_in_threadpool(read_pinned_token, claim, tool_name) if attempted else None
+        headers = {"X-Request-ID": claim.request_id}
+        if token is not None:
+            headers["Authorization"] = f"Bearer {token}"
         async with timeout(settings.tool_timeout_seconds):
             async with client.stream(
                 "GET", urljoin(claim.dispatch_url, f"/operations/{operation_id}"),
-                headers={"X-Request-ID": claim.request_id},
+                headers=headers,
             ) as response:
                 successful_lookup = response.is_success
                 if successful_lookup or response.status_code == 404:
@@ -1044,13 +1106,13 @@ async def read_stub_result(client, claim):
                 and result.get("execution_status") == 200
                 and "execution_body" in result
             ):
-                return tool_success(operation_id, result["execution_body"], claim.filters), False
+                return tool_success(operation_id, result["execution_body"], claim.filters, token), False
         if response.status_code == 404:
             if isinstance(result, dict) and isinstance(result.get("error"), dict):
                 return None, result["error"].get("code") == "result_not_found"
     except tool_filters.FilterBlock as block:
         if successful_lookup:
             return blocked_outcome(operation_id, block), False
-    except (TimeoutError, httpx.RequestError, ValueError, RecursionError):
+    except (tool_credentials.CredentialUnavailable, TimeoutError, httpx.RequestError, ValueError, RecursionError):
         pass
     return None, False

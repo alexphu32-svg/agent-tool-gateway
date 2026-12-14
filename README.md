@@ -83,13 +83,13 @@ See [API.md](docs/API.md#tool-contract) for the tool contract and test controls.
 ## Decisions and trade-offs
 
 - Tool permissions and approver membership are separate Postgres records. The local demo uses `X-Agent-ID` for the caller and the separately seeded `approver-demo` identity.
+- Tool credentials are encrypted in Postgres and pinned when execution begins. Configure `TOOL_CREDENTIAL_ENCRYPTION_KEY` and use the seeded `credential-admin-demo` identity for rotation. See [the credential API](docs/API.md#set-or-rotate-a-tool-credential).
 - Postgres keeps the admission window, operation ownership, attempt count, and terminal result durable. The gateway reuses the operation ID across attempts and checks for a committed stub result before resending after a crash. An interrupted tool without replay guarantees can end in `outcome_unknown`.
 - Postgres advisory locks release execution slots on session loss. The gateway rejects excess attempts immediately with `503 tool_busy` and admits one shared breaker probe after cooldown.
 - Audit events store input shape and filter decisions. Terminal results and their audit records commit together. The URL guard checks supplied URL values and DNS answers, and tools that fetch URLs remain responsible for their connection and redirect checks.
 
 ## What I cut and why
 
-- **Feature 11, tool credentials.** The demo tools use fake data and require no secrets. Encrypted storage, credential injection, and rotation were deferred.
 - **Feature 13, sustained performance.** I prioritized feature verification and measured the audit verifier separately. The sustained gateway benchmark is deferred.
 
 ## Performance status
@@ -111,6 +111,6 @@ The Feature 13 benchmark remains unmeasured. Its targets are 200 calls per secon
 ## What I'd do before production
 
 - Replace the demo identity header with verified caller identity and enforce authorization for approval and tool-registration APIs. Restrict or remove the stub test controls from deployed images.
-- Use managed secrets for tool credentials and support audited rotation. Restrict outbound network access and enforce destination pinning and redirect revalidation in tools that fetch URLs.
+- Manage the credential encryption key in a production secret manager and plan key rotation. Restrict outbound network access and enforce destination pinning and redirect revalidation in tools that fetch URLs.
 - Anchor audit checkpoints outside the writable database, restrict audit-list access, set a retention policy, and exercise database backups and restore procedures.
 - Benchmark against a fast upstream with all controls enabled. Measure throughput, gateway-added p95 latency, errors, and memory. Profile Postgres connections and audit-head lock contention under load.

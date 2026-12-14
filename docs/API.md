@@ -8,7 +8,7 @@ Base URL for local Compose: `http://localhost:8000`. Request and response bodies
 
 | Header | Where | Meaning |
 | --- | --- | --- |
-| `X-Agent-ID` | Required on tool calls, background polling, and approval decisions | Local interview identity by header. Caller permissions and approval membership are stored separately. |
+| `X-Agent-ID` | Required on tool calls, background polling, approval decisions, and credential rotation | Local interview identity by header. Caller permissions, approval membership, and credential administration are stored separately. |
 | `Idempotency-Key` | Required on tool calls | A nonempty, case-sensitive key unique to the agent's logical call. Generate a new key for a new operation. |
 | `X-Webhook-URL` | Optional on background submissions | Destination for a signed terminal-result notification. |
 | `Content-Type: application/json` | JSON requests | Use for registration and execution requests. |
@@ -44,6 +44,16 @@ Host: localhost:8000
 ```
 
 Returns `200` with a `tools` array of registered objects. An empty registry returns `{"tools":[]}`.
+
+### Set or rotate a tool credential
+
+`PUT /tools/{tool_name}/credential` accepts a JSON object with a `credential` field containing a bearer token up to 4096 characters. It returns `200` with only the tool name and the new version, for example `{"tool_name":"demo","version":1}`. The first successful request creates version 1. Each subsequent successful request creates the next version. Compose seeds `credential-admin-demo` in the credential administrator role. Call permission or approval membership alone does not confer that role.
+
+Set `TOOL_CREDENTIAL_ENCRYPTION_KEY` to a padded URL-safe Base64 encoding of 32 random bytes before configuring credentials. All gateway instances sharing the database need the same key, including after restart. Postgres stores AES-256-GCM ciphertext and its nonce. Tool credentials can rotate independently of the encryption key. Keep old versions available while interrupted operations may still need them.
+
+An operation pins the latest committed version at its first permitted execution attempt. Retries and replay-safe recovery use that version, including for the recovery lookup. A tool with no credential at that point receives no bearer header for that operation. The gateway sends the token in `Authorization: Bearer …` only to the execution or recovery endpoint and blocks JSON results that echo the pinned token. Use HTTPS for credential-bearing requests outside the local Compose demo. The rotation event stores only tool, actor, request ID, and version metadata.
+
+Rotation returns `403 forbidden` for callers outside the admin role, `404 tool_not_found` for unknown tools, `422 invalid_credential` for malformed bodies or tokens, and `503 credential_unavailable` when the key is missing or invalid. A database failure returns `503 service_unavailable`.
 
 ### Run a tool
 
@@ -86,8 +96,8 @@ A pre-admission denial has no operation ID. A terminal failure of an accepted ca
 | 413 | `input_too_large` | Input exceeds the byte or nesting limit when that filter is enabled. |
 | 422 | `schema_invalid`, `tool_rejected` | Input fails its schema, with the offending field in `error.field`, or the tool returns a permanent 4xx and the accepted call fails without a retry. |
 | 429 | `rate_limited` | An agent/tool pair already admitted ten new calls in the past 60 seconds. |
-| 503 | `tool_busy`, `circuit_open`, `service_unavailable` | All execution slots for the tool are in use, the circuit is cooling down or probing, or the gateway cannot complete admission. |
-| 502 | `retries_exhausted`, `outcome_unknown`, `output_blocked` | The retry budget ends after a confirmed non-timeout failure, an attempt may have applied an effect that the gateway could not verify, or an enabled output check blocks the result. |
+| 503 | `tool_busy`, `circuit_open`, `credential_unavailable`, `service_unavailable` | All execution slots are in use, the circuit is cooling down or probing, the required credential cannot be decrypted before sending, or the gateway cannot complete admission. |
+| 502 | `retries_exhausted`, `outcome_unknown`, `output_blocked` | The retry budget ends after a confirmed non-timeout failure, an attempt may have applied an effect that the gateway could not verify, or an output check blocks the result. |
 | 504 | `tool_timeout` | The attempt budget ends on a timeout and the gateway knows no request applied an effect. |
 
 Every execution attempt has a deadline and uses the same operation ID. The delay before the first retry is `TOOL_RETRY_BASE_SECONDS` and doubles on each retry up to five seconds. `TOOL_MAX_ATTEMPTS` includes the initial attempt. The gateway retries failures before a connection is established and retries ambiguous failures only for the configured stub at `STUB_URL/invoke`. Tool `4xx` ends execution attempts immediately. `outcome_unknown` means an effect may exist. A new key creates a separate operation.
@@ -286,3 +296,4 @@ Gateway and stub requests emit JSON `http_request` records with a request ID, ro
 - 2026-12-14 — Seeded five named demo stubs in the shared service and added correlated JSON request and per-tool attempt logs.
 - 2026-12-14 — Added checkpointed audit verification, suffix deletion detection, and filtered snapshot pagination.
 - 2026-12-14 — Added durable background calls, agent-scoped polling, and signed webhook redelivery.
+- 2026-12-14 — Added encrypted tool credential versions, admin-only rotation, and version pinning across execution retries and recovery.

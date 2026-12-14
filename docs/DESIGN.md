@@ -47,6 +47,10 @@ The Compose demo covers Features 1–10 and 12. The test map below records the b
 - Reuse the URL guard at submission and delivery. The worker pins the connection to a validated public address, preserves the HTTP authority and TLS hostname, and treats redirects as failed responses. Signing uses HMAC-SHA256 over the delivery ID and exact body bytes with an environment-configured secret.
 - The Compose redelivery test validates and pins a public-literal callback URL, then uses a test-only HTTPX hook in the isolated gateway process to reach a loopback receiver inside the gateway container. The live demo receiver is still awaiting confirmation.
 
+## 11. Tool credentials
+
+- Balaji confirmed using the existing `X-Agent-ID` header with the separately seeded `credential-admin-demo` identity for tool credential rotation in the local demo.
+
 ## Changes during the day
 
 - I asked how to handle a crash that leaves the tool call outcome ambiguous. Balaji delegated the design decision to me.

@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from math import isfinite
 from os import getenv
 
@@ -15,6 +15,7 @@ class Settings:
     tool_timeout_seconds: float = float(getenv("TOOL_TIMEOUT_SECONDS", "2"))
     tool_max_attempts: int = int(getenv("TOOL_MAX_ATTEMPTS", "3"))
     tool_retry_base_seconds: float = float(getenv("TOOL_RETRY_BASE_SECONDS", "0.2"))
+    tool_credential_encryption_key: str = field(default=getenv("TOOL_CREDENTIAL_ENCRYPTION_KEY", ""), repr=False)
     tool_concurrency_limit: int = int(getenv("TOOL_CONCURRENCY_LIMIT", "20"))
     tool_breaker_failure_threshold: int = int(getenv("TOOL_BREAKER_FAILURE_THRESHOLD", "10"))
     tool_breaker_cooldown_seconds: float = float(getenv("TOOL_BREAKER_COOLDOWN_SECONDS", "10"))
