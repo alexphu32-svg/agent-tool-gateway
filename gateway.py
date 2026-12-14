@@ -1,7 +1,10 @@
 import json
+from asyncio import sleep
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from datetime import timedelta
 from math import ceil
+from time import monotonic
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.request import Request as ToolRequest, urlopen
@@ -9,7 +12,7 @@ from uuid import uuid4
 
 import psycopg
 from fastapi import FastAPI, Header, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from jsonschema import Draft202012Validator, ValidationError
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
@@ -24,6 +27,12 @@ DEMO_SCHEMA = {
     "required": ["reference"],
     "additionalProperties": False,
 }
+
+
+@dataclass(frozen=True)
+class CallClaim:
+    operation_id: str
+    dispatch_url: str | None = None
 
 
 def connect_db():
@@ -79,6 +88,19 @@ async def lifespan(app: FastAPI):
         connection.execute("""
             INSERT INTO tool_permissions (agent_id, tool_name) VALUES ('agent-demo', 'demo')
             ON CONFLICT (agent_id, tool_name) DO NOTHING
+        """)
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS tool_calls (
+                agent_id text NOT NULL,
+                idempotency_key text NOT NULL,
+                tool_name text NOT NULL,
+                canonical_input text NOT NULL,
+                operation_id text NOT NULL UNIQUE,
+                response_status integer,
+                response_body bytea,
+                PRIMARY KEY (agent_id, idempotency_key),
+                CHECK ((response_status IS NULL) = (response_body IS NULL))
+            )
         """)
     yield
 
@@ -140,12 +162,20 @@ async def run_tool(
         )
     try:
         tool_input = await request.json()
+        canonical_input = json.dumps(tool_input, sort_keys=True, separators=(",", ":"), allow_nan=False)
     except ValueError:
         return error_response(400, "invalid_request", "The body must contain valid JSON.")
-    return await run_in_threadpool(execute_call, agent_id, tool_name, tool_input)
+    claim = await run_in_threadpool(
+        claim_call, agent_id, idempotency_key, tool_name, tool_input, canonical_input
+    )
+    if isinstance(claim, Response):
+        return claim
+    if claim.dispatch_url is None:
+        return await wait_for_result(claim.operation_id)
+    return await run_in_threadpool(dispatch_and_store, claim, tool_name, tool_input)
 
 
-def execute_call(agent_id: str, tool_name: str, tool_input: Any):
+def claim_call(agent_id: str, key: str, tool_name: str, tool_input: Any, canonical_input: str):
     try:
         with connect_db() as connection:
             tool = connection.execute(
@@ -158,13 +188,93 @@ def execute_call(agent_id: str, tool_name: str, tool_input: Any):
             if invalid_input is not None:
                 return invalid_input
 
+            permission = connection.execute(
+                """
+                SELECT 1 FROM tool_permissions WHERE agent_id = %s AND tool_name = %s
+                FOR UPDATE
+                """,
+                (agent_id, tool_name),
+            ).fetchone()
+            if permission is None:
+                return error_response(403, "forbidden", "The agent may not call this tool.")
+
+            operation_id = f"op_{uuid4().hex}"
+            created = connection.execute(
+                """
+                INSERT INTO tool_calls
+                    (agent_id, idempotency_key, tool_name, canonical_input, operation_id)
+                VALUES (%s, %s, %s, %s, %s)
+                ON CONFLICT (agent_id, idempotency_key) DO NOTHING
+                RETURNING operation_id
+                """,
+                (agent_id, key, tool_name, canonical_input, operation_id),
+            ).fetchone()
+            if created is None:
+                saved = connection.execute(
+                    """
+                    SELECT tool_name, canonical_input, operation_id, response_status, response_body
+                    FROM tool_calls WHERE agent_id = %s AND idempotency_key = %s
+                    """,
+                    (agent_id, key),
+                ).fetchone()
+                if saved["tool_name"] != tool_name or saved["canonical_input"] != canonical_input:
+                    return error_response(
+                        409, "idempotency_conflict", "This idempotency key belongs to a different call."
+                    )
+                if saved["response_status"] is not None:
+                    return stored_response(saved)
+                return CallClaim(saved["operation_id"])
+
             denial = check_admission(connection, agent_id, tool_name)
             if denial is not None:
+                connection.rollback()
                 return denial
+            return CallClaim(operation_id, tool["url"])
     except psycopg.Error:
         return error_response(503, "service_unavailable", "The gateway could not check admission.")
 
-    return dispatch(tool_name, tool["url"], tool_input)
+
+def stored_response(call):
+    return Response(
+        content=call["response_body"], status_code=call["response_status"], media_type="application/json"
+    )
+
+
+def read_completed_call(operation_id):
+    with connect_db() as connection:
+        return connection.execute(
+            """
+            SELECT response_status, response_body FROM tool_calls
+            WHERE operation_id = %s AND response_status IS NOT NULL
+            """,
+            (operation_id,),
+        ).fetchone()
+
+
+async def wait_for_result(operation_id):
+    deadline = monotonic() + max(30, settings.tool_timeout_seconds + settings.db_connect_timeout_seconds)
+    try:
+        while monotonic() < deadline:
+            saved = await run_in_threadpool(read_completed_call, operation_id)
+            if saved is not None:
+                return stored_response(saved)
+            await sleep(0.05)
+    except psycopg.Error:
+        return error_response(503, "service_unavailable", "The stored result is unavailable.")
+    return error_response(503, "service_unavailable", "The original result is not ready. Retry with the same key.")
+
+
+def dispatch_and_store(claim, tool_name, tool_input):
+    response = dispatch(claim.operation_id, tool_name, claim.dispatch_url, tool_input)
+    try:
+        with connect_db() as connection:
+            connection.execute(
+                "UPDATE tool_calls SET response_status = %s, response_body = %s WHERE operation_id = %s",
+                (response.status_code, response.body, claim.operation_id),
+            )
+    except psycopg.Error:
+        return error_response(503, "service_unavailable", "The gateway could not store the tool result.")
+    return response
 
 
 def validate_input(schema, tool_input):
@@ -182,16 +292,6 @@ def validate_input(schema, tool_input):
 
 def check_admission(connection, agent_id, tool_name):
     pair = (agent_id, tool_name)
-    permission = connection.execute(
-        """
-        SELECT 1 FROM tool_permissions WHERE agent_id = %s AND tool_name = %s
-        FOR UPDATE
-        """,
-        pair,
-    ).fetchone()
-    if permission is None:
-        return error_response(403, "forbidden", "The agent may not call this tool.")
-
     # Sample time after acquiring the lock, so waiting transactions get the current window.
     now = connection.execute("SELECT clock_timestamp() AS now").fetchone()["now"]
     cutoff = now - timedelta(minutes=1)
@@ -223,8 +323,7 @@ def check_admission(connection, agent_id, tool_name):
     return None
 
 
-def dispatch(tool_name, url, tool_input):
-    operation_id = f"op_{uuid4().hex}"
+def dispatch(operation_id, tool_name, url, tool_input):
     outbound = ToolRequest(
         url,
         data=json.dumps({"tool": tool_name, "input": tool_input}, sort_keys=True).encode(),
@@ -253,4 +352,4 @@ def dispatch(tool_name, url, tool_input):
             502, "tool_unavailable", "The tool did not return a usable result.", operation_id=operation_id
         )
 
-    return {"operation_id": operation_id, "status": "succeeded", "result": result}
+    return JSONResponse({"operation_id": operation_id, "status": "succeeded", "result": result})

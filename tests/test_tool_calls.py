@@ -6,7 +6,7 @@ import unittest
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from threading import Barrier
+from threading import Barrier, Event
 from time import monotonic, sleep
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
@@ -25,14 +25,14 @@ def request_count():
         return json.load(response)["requests"]
 
 
-def demo_call(tool_input, agent_id="agent-demo", gateway_url=GATEWAY_URL):
+def demo_call(tool_input, agent_id="agent-demo", gateway_url=GATEWAY_URL, *, key=None, tool="demo"):
     return Request(
-        f"{gateway_url}/tools/demo/calls",
+        f"{gateway_url}/tools/{tool}/calls",
         data=json.dumps(tool_input).encode(),
         headers={
             "Content-Type": "application/json",
             "X-Agent-ID": agent_id,
-            "Idempotency-Key": uuid4().hex,
+            "Idempotency-Key": key if key is not None else uuid4().hex,
         },
         method="POST",
     )
@@ -47,10 +47,27 @@ def call_status(request):
             return response.code
 
 
+def successful_response(request):
+    with urlopen(request, timeout=5) as response:
+        return response.status, response.read()
+
+
+def set_stub_hold(reference, method):
+    url = f"{settings.stub_url.rstrip('/')}/_test/held-references/{reference}"
+    with urlopen(Request(url, method=method), timeout=5):
+        pass
+
+
 def remove_test_agent(agent_id):
     with connect_db() as connection:
+        connection.execute("DELETE FROM tool_calls WHERE agent_id = %s", (agent_id,))
         connection.execute("DELETE FROM tool_admissions WHERE agent_id = %s", (agent_id,))
         connection.execute("DELETE FROM tool_permissions WHERE agent_id = %s", (agent_id,))
+
+
+def remove_test_tool(tool):
+    with connect_db() as connection:
+        connection.execute("DELETE FROM tools WHERE name = %s", (tool,))
 
 
 @contextmanager
@@ -193,3 +210,94 @@ class ToolCallTest(unittest.TestCase):
             self.assertEqual(call_status(demo_call({"reference": "slot-open"}, agent_id, gateway_url)), 200)
             self.assertEqual(call_status(demo_call({"reference": "full-again"}, agent_id, gateway_url)), 429)
             self.assertEqual(request_count(), before + 11)
+
+    def test_in_flight_and_completed_replays_return_the_same_stored_result(self):
+        agent_id = self.grant_test_permission()
+        reference = f"held-{uuid4().hex}"
+        key = uuid4().hex
+        before = request_count()
+        duplicate_started = Event()
+
+        def call():
+            return successful_response(demo_call({"reference": reference}, agent_id, key=key))
+
+        def duplicate_call():
+            duplicate_started.set()
+            return call()
+
+        set_stub_hold(reference, "PUT")
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            try:
+                original = pool.submit(call)
+                deadline = monotonic() + 1.5
+                while request_count() == before and monotonic() < deadline:
+                    sleep(0.02)
+                self.assertEqual(request_count(), before + 1)
+                self.assertFalse(original.done())
+
+                duplicate = pool.submit(duplicate_call)
+                self.assertTrue(duplicate_started.wait(timeout=1))
+                with self.assertRaises(TimeoutError):
+                    duplicate.result(timeout=0.3)
+                self.assertEqual(request_count(), before + 1)
+            finally:
+                set_stub_hold(reference, "DELETE")
+            original_result = original.result(timeout=5)
+            self.assertEqual(duplicate.result(timeout=5), original_result)
+
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        with running_gateway(port) as gateway_url:
+            replay = demo_call({"reference": reference}, agent_id, gateway_url, key=key)
+            self.assertEqual(successful_response(replay), original_result)
+        self.assertEqual(request_count(), before + 1)
+
+    def test_key_conflicts_across_tools_and_inputs_but_is_scoped_to_agent(self):
+        agent_id = self.grant_test_permission()
+        other_agent = self.grant_test_permission()
+        other_tool = f"test-tool-{uuid4().hex}"
+        with connect_db() as connection:
+            connection.execute(
+                "INSERT INTO tools SELECT %s, url, input_schema FROM tools WHERE name = 'demo'",
+                (other_tool,),
+            )
+            connection.execute(
+                "INSERT INTO tool_permissions (agent_id, tool_name) VALUES (%s, %s)",
+                (agent_id, other_tool),
+            )
+        self.addCleanup(remove_test_tool, other_tool)
+
+        key = uuid4().hex
+        tool_input = {"reference": "original"}
+        before = request_count()
+        original = successful_response(demo_call(tool_input, agent_id, key=key))
+        conflicts = (
+            demo_call({"reference": "changed"}, agent_id, key=key),
+            demo_call(tool_input, agent_id, key=key, tool=other_tool),
+        )
+        for request in conflicts:
+            with self.assertRaises(HTTPError) as conflict:
+                urlopen(request, timeout=5).close()
+            with conflict.exception as response:
+                self.assertEqual(response.code, 409)
+                self.assertEqual(json.load(response)["error"]["code"], "idempotency_conflict")
+        self.assertEqual(request_count(), before + 1)
+
+        independent = successful_response(demo_call(tool_input, other_agent, key=key))
+        self.assertNotEqual(json.loads(independent[1])["operation_id"], json.loads(original[1])["operation_id"])
+        self.assertEqual(request_count(), before + 2)
+
+    def test_replay_returns_the_original_result_at_full_quota(self):
+        agent_id = self.grant_test_permission()
+        key = uuid4().hex
+        tool_input = {"reference": "replay-at-capacity"}
+        before = request_count()
+        original = successful_response(demo_call(tool_input, agent_id, key=key))
+        for index in range(9):
+            self.assertEqual(call_status(demo_call({"reference": f"fill-{index}"}, agent_id)), 200)
+
+        self.assertEqual(call_status(demo_call(tool_input, agent_id)), 429)
+        self.assertEqual(successful_response(demo_call(tool_input, agent_id, key=key)), original)
+        self.assertEqual(call_status(demo_call(tool_input, agent_id)), 429)
+        self.assertEqual(request_count(), before + 10)

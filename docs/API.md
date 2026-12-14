@@ -1,6 +1,6 @@
 # API specification
 
-The gateway supports `GET /health`, `GET /tools`, `POST /tools/demo/calls`, and stub execution. On startup, it seeds `demo` and grants `agent-demo` permission to use it. A call requires both headers, passes schema and policy checks, and sends one HTTP request. Durable idempotency, retries, audit, registration, and recovery lookup remain planned. A stub connection or response failure in this slice returns `502 tool_unavailable`.
+The gateway supports `GET /health`, `GET /tools`, `POST /tools/demo/calls`, and stub execution. On startup, it seeds `demo` and grants `agent-demo` permission to use it. Calls require both headers and pass schema and policy checks. A newly admitted operation sends one HTTP request. Postgres stores the agent-scoped key and terminal response. Retries, audit, registration, and recovery of interrupted operations remain planned. A stub connection or response failure in this slice returns `502 tool_unavailable`.
 
 ## Gateway API
 
@@ -11,7 +11,7 @@ Base URL for local Compose: `http://localhost:8000`. Request and response bodies
 | `X-Agent-ID` | Required on tool calls | Agent identity used for permissions, idempotency, and rate limits. Local interview identity by header. Permissions are seeded for the demo. |
 | `Idempotency-Key` | Required on tool calls | A nonempty, case-sensitive key unique to the agent's logical call. Generate a new key for a new operation. |
 | `Content-Type: application/json` | JSON requests | Use for registration and execution requests. |
-| `X-Request-ID` | Gateway responses, planned | Gateway-generated ID for the HTTP request. Retries and replays can have different request IDs while sharing the same operation ID. |
+| `X-Request-ID` | Gateway responses | Gateway-generated ID for the HTTP request. Replays get a new request ID while sharing the original operation ID. |
 | `Retry-After` | Rate-limit responses | Seconds until capacity is expected to be available, rounded up. |
 
 ### Health
@@ -62,9 +62,9 @@ A successful call returns `200`.
 {"operation_id":"op_7f03","status":"succeeded","result":{"reference":"example-123","status":"applied"}}
 ```
 
-After schema validation, agents without a stored permission get `403 forbidden`. The gateway admits up to ten calls per rolling 60 seconds for each agent/tool pair by default. Admissions survive a gateway restart. A `429 rate_limited` response includes `Retry-After` and sends no request to the stub. Until durable idempotency is implemented, each admitted submission counts, even when it repeats an idempotency key.
+After schema validation, agents without a stored permission get `403 forbidden`. The gateway admits up to ten new operations per rolling 60 seconds for each agent/tool pair by default. Admissions survive a gateway restart. A `429 rate_limited` response includes `Retry-After`, sends no request to the stub, and leaves the key available for a later submission.
 
-Planned idempotency behavior: for a valid, authorized request, the first accepted call binds the agent's key to the tool, canonical JSON input, and one stable operation ID. JSON object key order and formatting do not change input identity. The same agent reusing the key with a different tool or input gets `409 idempotency_conflict` before dispatch. A matching replay waits for the original terminal result or returns the stored HTTP status and body if it finished. It uses the original admission. Resend the original key and input after a client-side disconnect to retrieve the result.
+For a valid, authorized request, the first accepted call binds the agent's key to the tool, canonical JSON input, and one stable operation ID. JSON object key order and formatting do not change input identity. The same agent reusing the key with a different tool or input gets `409 idempotency_conflict` before dispatch. A matching replay waits for the original terminal result or returns the stored HTTP status and body if it finished. It uses the original admission even at full quota. A wait that times out returns `503 service_unavailable`. Resend the same key and input to check again. A replay cannot dispatch an operation left unfinished by an interruption. Its recovery policy is planned.
 
 A pre-admission denial has no operation ID. A terminal failure of an accepted call carries its operation ID and `status: "failed"`.
 
@@ -146,3 +146,4 @@ Stub errors use the same `{"error":{"code":"…","message":"…"}}` envelope wit
 - 2026-12-14 — Initial draft covering synchronous execution, agent-scoped idempotency, HTTP errors, stub execution and recovery lookup, and separate terminal, denial, and replay audit events.
 - 2026-12-14 — Implemented seeded tool listing, input validation, and one HTTP execution attempt for `demo`.
 - 2026-12-14 — Added seeded permissions and a durable rolling quota per agent and tool.
+- 2026-12-14 — Added agent-scoped idempotency and stored response replay, including at full quota.

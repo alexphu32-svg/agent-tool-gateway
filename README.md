@@ -70,7 +70,7 @@ With the stack running, execute the smoke test:
 docker compose exec -T gateway python -m unittest discover -s tests
 ```
 
-The smoke test checks gateway health and the stub over HTTP. The tool-call tests use the default quota and verify the seeded tool, successful calls, schema and permission denials, a 50-call burst, and quota persistence across a gateway process restart.
+The smoke test checks gateway health and the stub over HTTP. The tool-call tests use the default quota and cover the seeded tool, schema and permission denials, concurrent admission, quota persistence across a gateway restart, and idempotent replays and conflicts.
 
 ## What you hand in at the end
 

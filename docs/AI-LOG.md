@@ -146,6 +146,30 @@ Reviewed the staged paths against the tested policy change, including the API an
 
 ---
 
+## Entry 12
+
+**What I asked for**
+
+Run the six existing Compose tests first, then add Postgres idempotency scoped to the agent and test replays, conflicts, and replay at full quota.
+
+**What we checked**
+
+All six baseline tests passed before edits. All nine tests passed after rebuilding. A duplicate waited while the original stub request was held, and the completed response replayed from another gateway process. Changed tool and input each returned `409`; a different agent could use the same key. At full quota, a matching replay returned the original response while fresh calls got `429`. The stub counter confirmed no extra deliveries for conflicts or replays.
+
+---
+
+## Entry 13
+
+**What I asked for**
+
+Confirm that the replay test counts exactly one stub execution request across the original call, the in-flight duplicate, and the completed replay. Add the assertion and rerun the suite only if it is missing, then commit the idempotency changes.
+
+**What we checked**
+
+The test reads the stub counter before the original call and asserts that it increased by exactly one after both replays. The existing assertion was part of the passing nine-test suite. Verified that only idempotency code, tests, and documentation were staged.
+
+---
+
 ## Decisions I made myself
 
 - I chose one stable operation ID per accepted call and reuse it across retries and restarts. Each stub commits the simulated action and its result in one transaction. A repeat request with the same operation ID returns the stored result without repeating the action. If a tool lacks that guarantee and an interruption leaves the outcome ambiguous, the call ends in `failed` with `outcome_unknown`. The gateway never automatically replays that call.
