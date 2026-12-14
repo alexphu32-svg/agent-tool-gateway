@@ -664,6 +664,18 @@ The test read the redacted snapshot while the stub was held and verified that th
 
 ---
 
+## Entry 46
+
+**What I asked for**
+
+Fast-forward `main` to the tested performance work at `b5e9f5a`, log the merge, push it to GitHub, and verify that `origin/main` includes the tested commit.
+
+**Handoff**
+
+Local `main` and `origin/main` both started at `359eb93`. I verified that both were ancestors of `b5e9f5a` and advanced local `main` with `git merge --ff-only`. The tested tip includes the performance work, the additional Compose acceptance checks, and the terminal audit allowlist. All 62 Compose tests passed at `b5e9f5a`, and the audit chain verified. Only this log entry was added after the tested tip.
+
+---
+
 ## Decisions I made myself
 
 - I chose one stable operation ID per accepted call and reuse it across retries and restarts. Each stub commits the simulated action and its result in one transaction. A repeat request with the same operation ID returns the stored result without repeating the action. If a tool lacks that guarantee and an interruption leaves the outcome ambiguous, the call ends in `failed` with `outcome_unknown`. The gateway never automatically replays that call.
