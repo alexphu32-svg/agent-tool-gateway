@@ -1,0 +1,8 @@
+*
+!Dockerfile
+!requirements.txt
+!gateway.py
+!settings.py
+!stub.py
+!tests/
+!tests/test_smoke.py

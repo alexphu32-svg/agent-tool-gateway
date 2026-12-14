@@ -86,6 +86,18 @@ Confirmed the new repository starts on `main` with an empty index. The commit st
 
 ---
 
+## Entry 7
+
+**What I asked for**
+
+Review the remaining changes and commit the files needed for the project.
+
+**What we checked**
+
+Rebuilt the Compose stack and reran the smoke test successfully. Checked that the README points to the three brief files and verified the nested copies are byte-for-byte identical. Left the duplicate brief, its archive, and `.DS_Store` outside Git.
+
+---
+
 ## Decisions I made myself
 
 - I chose one stable operation ID per accepted call and reuse it across retries and restarts. Each stub commits the simulated action and its result in one transaction. A repeat request with the same operation ID returns the stored result without repeating the action. If a tool lacks that guarantee and an interruption leaves the outcome ambiguous, the call ends in `failed` with `outcome_unknown`. The gateway never automatically replays that call.
