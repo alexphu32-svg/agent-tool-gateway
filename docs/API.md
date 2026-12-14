@@ -1,17 +1,144 @@
-# API spec
+# API specification
 
-Due T+1:15.
-
-We run our checks from this file, so write it for someone who can't ask you. `brief/2-build-spec.md` (section API) lists what it has to cover.
+Draft for the design walkthrough. The scaffold currently serves gateway `GET /health` and a placeholder stub `POST /invoke`. The rest of this contract describes planned behavior.
 
 ## Gateway API
 
-_How an agent identifies itself, how idempotency keys are sent, your main endpoints with one example request each, and the status code and error shape for every case._
+Base URL for local Compose: `http://localhost:8000`. Request and response bodies use JSON.
+
+| Header | Where | Meaning |
+| --- | --- | --- |
+| `X-Agent-ID` | Required on tool calls | Agent identity used for permissions, idempotency, and rate limits. Local interview identity by header. Permissions are seeded for the demo. |
+| `Idempotency-Key` | Required on tool calls | A nonempty, case-sensitive key unique to the agent's logical call. Generate a new key for a new operation. |
+| `Content-Type: application/json` | JSON requests | Use for registration and execution requests. |
+| `X-Request-ID` | Gateway responses, planned | Gateway-generated ID for the HTTP request. Retries and replays can have different request IDs while sharing the same operation ID. |
+| `Retry-After` | Rate-limit responses | Seconds until capacity is expected to be available, rounded up. |
+
+### Health
+
+```http
+GET /health HTTP/1.1
+Host: localhost:8000
+```
+
+Postgres responding returns `200 {"status":"ok"}`. A failed database check returns `503 {"status":"unavailable"}`.
+
+### Register and list tools
+
+Register a tool by name, execution URL, and JSON Schema for its input. Register and list are local setup endpoints. Seed `agent-demo` with permission for `demo` before running the call example.
+
+```http
+POST /tools HTTP/1.1
+Host: localhost:8000
+Content-Type: application/json
+
+{"name":"demo","url":"http://stub:8000/invoke","input_schema":{"type":"object","properties":{"reference":{"type":"string","minLength":1}},"required":["reference"],"additionalProperties":false}}
+```
+
+A successful registration returns `201` and the registered object. Invalid registration returns `422 invalid_registration`. A duplicate name returns `409 tool_already_registered`.
+
+```http
+GET /tools HTTP/1.1
+Host: localhost:8000
+```
+
+Returns `200` with a `tools` array of registered objects. An empty registry returns `{"tools":[]}`.
+
+### Run a tool
+
+```http
+POST /tools/demo/calls HTTP/1.1
+Host: localhost:8000
+Content-Type: application/json
+X-Agent-ID: agent-demo
+Idempotency-Key: demo-call-001
+
+{"reference":"example-123"}
+```
+
+A successful call returns `200`.
+
+```json
+{"operation_id":"op_7f03","status":"succeeded","result":{"reference":"example-123","status":"applied"}}
+```
+
+For a valid, authorized request, the first accepted call binds the agent's key to the tool, canonical JSON input, and one stable operation ID. JSON object key order and formatting do not change input identity. The same agent reusing the key with a different tool or input gets `409 idempotency_conflict` before dispatch. A matching replay waits for the original terminal result if it is still running, or returns the stored HTTP status and body if it finished. It uses the original admission. Resend the original key and input after a client-side disconnect to retrieve the result.
+
+A pre-admission denial has no operation ID. A terminal failure of an accepted call carries its operation ID and `status: "failed"`.
+
+```json
+{"error":{"code":"schema_invalid","message":"reference must be a string","field":"/reference"}}
+```
+
+```json
+{"operation_id":"op_7f03","status":"failed","error":{"code":"outcome_unknown","message":"The tool may have committed. This operation will not be replayed automatically."}}
+```
+
+| HTTP status | Error code | When returned |
+| --- | --- | --- |
+| 400 | `invalid_request` | A required header is missing or the JSON is malformed. |
+| 403 | `forbidden`, `input_blocked` | The agent lacks permission, or an enabled input filter blocks the request or fails closed. |
+| 404 | `tool_not_found` | No tool is registered under that name. |
+| 409 | `idempotency_conflict` | The agent's key is already bound to a different tool or input. |
+| 413 | `input_too_large` | Input exceeds the byte or nesting limit when that filter is enabled. |
+| 422 | `schema_invalid`, `tool_rejected` | Input fails its schema, with the offending field in `error.field`, or the tool returns a permanent 4xx and the accepted call fails without a retry. |
+| 429 | `rate_limited` | An agent/tool pair already admitted ten new calls in the past 60 seconds. |
+| 503 | `tool_busy`, `circuit_open`, `service_unavailable` | No slot is available, the circuit is open, or the gateway cannot complete admission. Cap and breaker responses apply once concurrency controls are built. |
+| 502 | `retries_exhausted`, `outcome_unknown`, `output_blocked` | The retry budget ends after a transient non-timeout failure, recovery cannot establish an interrupted call's effect, or an enabled output check blocks the result. |
+| 504 | `tool_timeout` | The last allowed attempt timed out and recovery can classify the operation as failed. |
+
+Use exponential backoff for retryable tool failures, with a timeout on every execution attempt. For a tool without the atomic guarantee, the agreed crash policy is to finalize an ambiguous interruption as `failed` with `outcome_unknown` and skip automatic replay. The treatment of ambiguous live timeouts or connection failures on those tools remains open in the design. `outcome_unknown` means an effect may exist. A new key creates a separate operation.
+
+### Verify the audit chain
+
+```http
+GET /audit/verify HTTP/1.1
+Host: localhost:8000
+```
+
+A completed check returns `200` with `{"status":"ok"}` or a broken record or gap, for example `{"status":"broken","sequence":12,"reason":"hash_mismatch"}` or `{"status":"broken","sequence":12,"reason":"missing_record"}`. Feature 6 covers edits and interior deletions. Detection of a deleted suffix is part of feature 12. A verifier that cannot run returns `503 service_unavailable`.
+
+- Every accepted operation has exactly one terminal `operation_terminal` event, committed with its final state and stored result. It includes the operation ID, agent, tool, redacted input, outcome, timestamps, and outbound execution attempt count. A read-only lookup is not an execution attempt.
+- Every denied call request is a separate `request_denied` event with its request ID, reason, and operation ID when applicable. Every matching replay is a separate `request_replayed` event with its request ID and the original operation ID. Neither adds a terminal outcome. Audit events omit personal-data values, and enabled filters record the filter name and reason for blocks or changes.
 
 ## Tool contract
 
-_What the gateway sends each stub tool, and what it expects back._
+### Execute
+
+The gateway sends the operation ID, tool name, and canonical input to the registered execution URL. It uses the same operation ID for every execution attempt and recovery replay. The original client key stays at the gateway.
+
+```http
+POST /invoke HTTP/1.1
+Host: stub:8000
+Content-Type: application/json
+X-Operation-ID: op_7f03
+
+{"tool":"demo","input":{"reference":"example-123"}}
+```
+
+```json
+{"reference":"example-123","status":"applied"}
+```
+
+The example result is returned with `200`. A replay-safe stub serializes execution by operation ID, binds the ID to the tool and input, and commits its simulated action and stored response status and body in one transaction. A repeat with the same tool and input returns that response, including when execution requests overlap. A repeat with a different tool or input returns `409 operation_conflict` without applying an effect. Tool 4xx responses are permanent. Tool 5xx, dropped connections, and timeouts are transient signals and can occur after a commit.
+
+### Look up a committed result
+
+The replay-safe stub exposes a read-only lookup on the same origin. Recovery can use it at the execution attempt limit.
+
+```http
+GET /operations/op_7f03 HTTP/1.1
+Host: stub:8000
+```
+
+```json
+{"operation_id":"op_7f03","status":"committed","execution_status":200,"execution_body":{"reference":"example-123","status":"applied"}}
+```
+
+A committed result returns `200`. `404 result_not_found` means no committed result is visible at lookup time, including while an earlier attempt may still be running. A lookup never performs the action. At the execution attempt limit, recovery uses a found result and sends no further execution request. If the outcome remains ambiguous, the gateway stores `failed` with `outcome_unknown`.
+
+Stub errors use the same `{"error":{"code":"…","message":"…"}}` envelope without gateway operation state.
 
 ## Changelog
 
-_What changed after T+1:15, and when._
+- 2026-12-14 — Initial draft covering synchronous execution, agent-scoped idempotency, HTTP errors, stub execution and recovery lookup, and separate terminal, denial, and replay audit events.

@@ -98,6 +98,19 @@ Rebuilt the Compose stack and reran the smoke test successfully. Checked that th
 
 ---
 
+## Entry 8
+
+**What I asked for**
+
+Draft the API contract from the design, log the work, commit both docs, and push. Specify one terminal audit outcome per operation and separate denial and replay events.
+
+**What we checked**
+
+Checked the endpoint examples, HTTP statuses, and error bodies against the brief and design. Parsed all JSON examples and checked that execution reuses the operation ID, recovery lookup is read-only, and denial and replay events never add a terminal outcome. The contract is a draft. GitHub sign-in for `alexphu32-svg` was still unavailable, and no `origin` was configured.
+
+---
+
 ## Decisions I made myself
 
 - I chose one stable operation ID per accepted call and reuse it across retries and restarts. Each stub commits the simulated action and its result in one transaction. A repeat request with the same operation ID returns the stored result without repeating the action. If a tool lacks that guarantee and an interruption leaves the outcome ambiguous, the call ends in `failed` with `outcome_unknown`. The gateway never automatically replays that call.
+- I chose one terminal audit outcome per accepted operation, with separate denial and replay events for individual requests.
