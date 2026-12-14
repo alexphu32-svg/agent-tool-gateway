@@ -70,7 +70,7 @@ With the stack running, execute the smoke test:
 docker compose exec -T gateway python -m unittest discover -s tests
 ```
 
-The test checks the gateway over HTTP, which exercises its Postgres connection, and calls the stub directly over the Compose network.
+The smoke test checks gateway health and the stub over HTTP. The tool-call tests list the seeded Postgres tool, exercise a successful call, and verify that a schema rejection sends zero requests to the stub.
 
 ## What you hand in at the end
 

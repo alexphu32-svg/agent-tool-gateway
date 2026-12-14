@@ -1,6 +1,6 @@
 # API specification
 
-Draft for the design walkthrough. The scaffold currently serves gateway `GET /health` and a placeholder stub `POST /invoke`. The rest of this contract describes planned behavior.
+The first tool-call slice supports `GET /health`, `GET /tools`, `POST /tools/demo/calls`, and stub execution. The gateway seeds `demo` on startup if it does not already exist. The call requires both headers, validates the stored schema, and sends one HTTP request. Policy enforcement, durable idempotency, retries, audit, registration, and recovery lookup remain planned. A stub connection or response failure in this slice returns `502 tool_unavailable`.
 
 ## Gateway API
 
@@ -142,3 +142,4 @@ Stub errors use the same `{"error":{"code":"…","message":"…"}}` envelope wit
 ## Changelog
 
 - 2026-12-14 — Initial draft covering synchronous execution, agent-scoped idempotency, HTTP errors, stub execution and recovery lookup, and separate terminal, denial, and replay audit events.
+- 2026-12-14 — Implemented seeded tool listing, input validation, and one HTTP execution attempt for `demo`.

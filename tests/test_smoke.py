@@ -11,7 +11,12 @@ class ComposeSmokeTest(unittest.TestCase):
             self.assertEqual(response.status, 200)
             self.assertEqual(json.load(response), {"status": "ok"})
 
-        request = Request(f"{settings.stub_url.rstrip('/')}/invoke", method="POST")
+        request = Request(
+            f"{settings.stub_url.rstrip('/')}/invoke",
+            data=json.dumps({"tool": "demo", "input": {"reference": "smoke"}}).encode(),
+            headers={"Content-Type": "application/json", "X-Operation-ID": "op_smoke"},
+            method="POST",
+        )
         with urlopen(request, timeout=settings.tool_timeout_seconds) as response:
             self.assertEqual(response.status, 200)
-            self.assertEqual(json.load(response), {"tool": "stub", "status": "ok"})
+            self.assertEqual(json.load(response), {"reference": "smoke", "status": "applied"})

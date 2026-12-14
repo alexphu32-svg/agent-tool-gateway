@@ -110,6 +110,18 @@ Checked the endpoint examples, HTTP statuses, and error bodies against the brief
 
 ---
 
+## Entry 9
+
+**What I asked for**
+
+Build the first tool call from the API contract. Seed and list one Postgres tool, validate its input, call the HTTP stub, and test success and schema rejection.
+
+**What we checked**
+
+Rebuilt the Compose stack and ran all three tests. The gateway listed the seeded `demo` tool and returned the stub result with one outbound request. An invalid `reference` returned `422 schema_invalid` at `/reference`, and the stub's execution request counter stayed unchanged. The existing health smoke test also passed.
+
+---
+
 ## Decisions I made myself
 
 - I chose one stable operation ID per accepted call and reuse it across retries and restarts. Each stub commits the simulated action and its result in one transaction. A repeat request with the same operation ID returns the stored result without repeating the action. If a tool lacks that guarantee and an interruption leaves the outcome ambiguous, the call ends in `failed` with `outcome_unknown`. The gateway never automatically replays that call.

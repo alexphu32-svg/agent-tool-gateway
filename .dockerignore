@@ -5,4 +5,4 @@
 !settings.py
 !stub.py
 !tests/
-!tests/test_smoke.py
+!tests/test_*.py
