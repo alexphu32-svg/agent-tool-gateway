@@ -170,6 +170,30 @@ The test reads the stub counter before the original call and asserts that it inc
 
 ---
 
+## Entry 15
+
+**What I asked for**
+
+Add configurable tool timeouts and exponential-backoff retries with a stable operation ID. Use a replay-safe stub and run the full Compose suite against scripted recovery, exhaustion, timeout, and tool rejection cases.
+
+**What we checked**
+
+The first build exposed that `.dockerignore` excluded the shared database module. After adding it to the build context, all three services became healthy and all 17 tests passed. The scripted tests verified increasing retry delays, one operation ID across attempts, and one durable effect after a `5xx` and a timeout. They also verified recovery by read-only lookup at the attempt limit, `502 retries_exhausted` for confirmed failures, `502 outcome_unknown` when timed-out requests left no visible result, and one delivery for a tool `4xx`.
+
+---
+
+## Entry 16
+
+**What I asked for**
+
+Log this task and commit the tested retry code, tests, and documentation. Keep unrelated files out and report the commit hash.
+
+**What we checked**
+
+Reviewed the retry changes against the current commit. The earlier registration work shared code, tests, and documentation with the retry changes. Prepared a retry-only snapshot and kept the registration edits, brief archives, duplicate brief, and local metadata outside the commit. All 14 tests in that snapshot passed in a separate Compose project with a fresh Postgres volume.
+
+---
+
 ## Decisions I made myself
 
 - I chose one stable operation ID per accepted call and reuse it across retries and restarts. Each stub commits the simulated action and its result in one transaction. A repeat request with the same operation ID returns the stored result without repeating the action. If a tool lacks that guarantee and an interruption leaves the outcome ambiguous, the call ends in `failed` with `outcome_unknown`. The gateway never automatically replays that call.

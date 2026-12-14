@@ -52,6 +52,12 @@ def successful_response(request):
         return response.status, response.read()
 
 
+def stub_script_request(reference, method="GET", steps=None):
+    url = f"{settings.stub_url.rstrip('/')}/_test/scripts/{reference}"
+    data = None if steps is None else json.dumps(steps).encode()
+    return Request(url, data=data, headers={"Content-Type": "application/json"}, method=method)
+
+
 def set_stub_hold(reference, method):
     url = f"{settings.stub_url.rstrip('/')}/_test/held-references/{reference}"
     with urlopen(Request(url, method=method), timeout=5):
@@ -110,6 +116,95 @@ class ToolCallTest(unittest.TestCase):
             )
         self.addCleanup(remove_test_agent, agent_id)
         return agent_id
+
+    def scripted_call(self, steps):
+        reference = f"script-{uuid4().hex}"
+        with urlopen(stub_script_request(reference, "PUT", steps), timeout=5):
+            pass
+        self.addCleanup(successful_response, stub_script_request(reference, "DELETE"))
+        return reference, demo_call({"reference": reference}, self.grant_test_permission())
+
+    def scripted_result(self, request):
+        budget = settings.tool_max_attempts * (settings.tool_timeout_seconds + 5) + 10
+        try:
+            response = urlopen(request, timeout=budget)
+        except HTTPError as error:
+            response = error
+        with response:
+            return response.code if isinstance(response, HTTPError) else response.status, json.load(response)
+
+    def assert_script_attempts(self, reference, operation_id, count):
+        _, body = successful_response(stub_script_request(reference))
+        attempts = json.loads(body)
+        self.assertEqual([attempt["operation_id"] for attempt in attempts], [operation_id] * count)
+        return [attempt["received_at"] for attempt in attempts]
+
+    def assert_stub_effects(self, operation_id, count):
+        with connect_db() as connection:
+            effects = connection.execute(
+                "SELECT count(*) AS effects FROM stub_operations WHERE operation_id = %s", (operation_id,)
+            ).fetchone()["effects"]
+        self.assertEqual(effects, count)
+
+    def test_retry_recovers_after_5xx_and_timeout_with_one_effect(self):
+        reference, request = self.scripted_call(["unavailable", "commit_timeout", "success"])
+        status, body = self.scripted_result(request)
+        self.assertEqual(status, 200)
+        self.assertEqual(body["result"], {"reference": reference, "status": "applied"})
+        operation_id = body["operation_id"]
+        first, second, third = self.assert_script_attempts(reference, operation_id, 3)
+        base_delay = settings.tool_retry_base_seconds
+        self.assertGreaterEqual(second - first, base_delay - 0.01)
+        self.assertGreaterEqual(third - second, settings.tool_timeout_seconds + min(2 * base_delay, 5) - 0.02)
+        self.assert_stub_effects(operation_id, 1)
+
+        changed_input = Request(
+            f"{settings.stub_url.rstrip('/')}/invoke",
+            data=b'{"tool":"demo","input":{"reference":"changed"}}',
+            headers={"Content-Type": "application/json", "X-Operation-ID": operation_id},
+            method="POST",
+        )
+        status, conflict = self.scripted_result(changed_input)
+        self.assertEqual(status, 409)
+        self.assertEqual(conflict["error"]["code"], "operation_conflict")
+        self.assert_stub_effects(operation_id, 1)
+
+    def test_final_lookup_recovers_a_commit_without_an_extra_attempt(self):
+        reference, request = self.scripted_call(["commit_unavailable"] * settings.tool_max_attempts)
+        status, body = self.scripted_result(request)
+        self.assertEqual(status, 200)
+        self.assertEqual(body["result"], {"reference": reference, "status": "applied"})
+        self.assert_script_attempts(reference, body["operation_id"], settings.tool_max_attempts)
+        self.assert_stub_effects(body["operation_id"], 1)
+
+    def test_retry_budget_exhaustion_is_stored_with_no_effect(self):
+        reference, request = self.scripted_call(["unavailable"] * settings.tool_max_attempts)
+        status, body = self.scripted_result(request)
+        self.assertEqual(status, 502)
+        self.assertEqual(body["status"], "failed")
+        self.assertEqual(body["error"]["code"], "retries_exhausted")
+        self.assertEqual(self.scripted_result(request), (status, body))
+        self.assert_script_attempts(reference, body["operation_id"], settings.tool_max_attempts)
+        self.assert_stub_effects(body["operation_id"], 0)
+
+    def test_timed_out_attempts_without_a_visible_commit_remain_ambiguous(self):
+        reference, request = self.scripted_call(["timeout"] * settings.tool_max_attempts)
+        status, body = self.scripted_result(request)
+        self.assertEqual(status, 502)
+        self.assertEqual(body["error"]["code"], "outcome_unknown")
+        self.assertEqual(self.scripted_result(request), (status, body))
+        received_at = self.assert_script_attempts(reference, body["operation_id"], settings.tool_max_attempts)
+        for first, second in zip(received_at, received_at[1:]):
+            self.assertGreaterEqual(second - first, settings.tool_timeout_seconds - 0.02)
+        self.assert_stub_effects(body["operation_id"], 0)
+
+    def test_tool_4xx_gets_no_retry(self):
+        reference, request = self.scripted_call(["reject", "success"])
+        status, body = self.scripted_result(request)
+        self.assertEqual(status, 422)
+        self.assertEqual(body["error"]["code"], "tool_rejected")
+        self.assert_script_attempts(reference, body["operation_id"], 1)
+        self.assert_stub_effects(body["operation_id"], 0)
 
     def test_seeded_tool_is_listed_and_executes_once(self):
         with urlopen(f"{GATEWAY_URL}/tools", timeout=5) as response:

@@ -1,6 +1,6 @@
 # API specification
 
-The gateway supports `GET /health`, `GET /tools`, `POST /tools/demo/calls`, and stub execution. On startup, it seeds `demo` and grants `agent-demo` permission to use it. Calls require both headers and pass schema and policy checks. A newly admitted operation sends one HTTP request. Postgres stores the agent-scoped key and terminal response. Retries, audit, registration, and recovery of interrupted operations remain planned. A stub connection or response failure in this slice returns `502 tool_unavailable`.
+The gateway supports `GET /health`, `GET /tools`, and `POST /tools/{name}/calls`. On startup, it seeds `demo` and grants `agent-demo` permission to use it. Calls require both headers and pass schema and policy checks. Postgres stores the agent-scoped key and terminal response. The gateway retries transient failures for the configured replay-safe stub and can recover a committed result at the attempt limit. Registration, audit, and recovery after a gateway interruption remain planned.
 
 ## Gateway API
 
@@ -86,10 +86,10 @@ A pre-admission denial has no operation ID. A terminal failure of an accepted ca
 | 422 | `schema_invalid`, `tool_rejected` | Input fails its schema, with the offending field in `error.field`, or the tool returns a permanent 4xx and the accepted call fails without a retry. |
 | 429 | `rate_limited` | An agent/tool pair already admitted ten new calls in the past 60 seconds. |
 | 503 | `tool_busy`, `circuit_open`, `service_unavailable` | No slot is available, the circuit is open, or the gateway cannot complete admission. Cap and breaker responses apply once concurrency controls are built. |
-| 502 | `retries_exhausted`, `outcome_unknown`, `output_blocked` | The retry budget ends after a transient non-timeout failure, recovery cannot establish an interrupted call's effect, or an enabled output check blocks the result. |
-| 504 | `tool_timeout` | The last allowed attempt timed out and recovery can classify the operation as failed. |
+| 502 | `retries_exhausted`, `outcome_unknown`, `output_blocked` | The retry budget ends after a confirmed non-timeout failure, an attempt may have applied an effect that the gateway could not verify, or an enabled output check blocks the result. |
+| 504 | `tool_timeout` | The attempt budget ends on a timeout and the gateway knows no request applied an effect. |
 
-Use exponential backoff for retryable tool failures, with a timeout on every execution attempt. For a tool without the atomic guarantee, the agreed crash policy is to finalize an ambiguous interruption as `failed` with `outcome_unknown` and skip automatic replay. The treatment of ambiguous live timeouts or connection failures on those tools remains open in the design. `outcome_unknown` means an effect may exist. A new key creates a separate operation.
+Every execution attempt has a deadline and uses the same operation ID. The delay before the first retry is `TOOL_RETRY_BASE_SECONDS` and doubles on each retry up to five seconds. `TOOL_MAX_ATTEMPTS` includes the initial attempt. The gateway retries failures before a connection is established and retries ambiguous failures only for the configured stub at `STUB_URL/invoke`. Tool `4xx` ends execution attempts immediately. `outcome_unknown` means an effect may exist. A new key creates a separate operation.
 
 ### Verify the audit chain
 
@@ -122,7 +122,7 @@ X-Operation-ID: op_7f03
 {"reference":"example-123","status":"applied"}
 ```
 
-The example result is returned with `200`. A replay-safe stub serializes execution by operation ID, binds the ID to the tool and input, and commits its simulated action and stored response status and body in one transaction. A repeat with the same tool and input returns that response, including when execution requests overlap. A repeat with a different tool or input returns `409 operation_conflict` without applying an effect. Tool 4xx responses are permanent. Tool 5xx, dropped connections, and timeouts are transient signals and can occur after a commit.
+The example result is returned with `200`. A replay-safe stub serializes execution by operation ID, binds the ID to the tool and input, and commits its simulated action and stored response status and body in one transaction. A repeat with the same tool and input returns that response, including when execution requests overlap. A repeat with a different tool or input returns `409 operation_conflict` without applying an effect. Tool 4xx responses are permanent. Tool 5xx, dropped connections, and timeouts are transient signals and can occur after a commit. The configured stub uses `X-Operation-Not-Applied: true` on a transient response when that attempt ended before applying an effect.
 
 ### Look up a committed result
 
@@ -147,3 +147,4 @@ Stub errors use the same `{"error":{"code":"…","message":"…"}}` envelope wit
 - 2026-12-14 — Implemented seeded tool listing, input validation, and one HTTP execution attempt for `demo`.
 - 2026-12-14 — Added seeded permissions and a durable rolling quota per agent and tool.
 - 2026-12-14 — Added agent-scoped idempotency and stored response replay, including at full quota.
+- 2026-12-14 — Added per-attempt deadlines, exponential backoff, and live result recovery from the replay-safe stub.

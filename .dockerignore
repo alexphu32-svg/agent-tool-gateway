@@ -1,6 +1,7 @@
 *
 !Dockerfile
 !requirements.txt
+!database.py
 !gateway.py
 !settings.py
 !stub.py

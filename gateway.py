@@ -1,23 +1,23 @@
 import json
-from asyncio import sleep
+from asyncio import sleep, timeout
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import timedelta
 from math import ceil
 from time import monotonic
 from typing import Any
-from urllib.error import HTTPError, URLError
-from urllib.request import Request as ToolRequest, urlopen
+from urllib.parse import urljoin
 from uuid import uuid4
 
+import httpx
 import psycopg
 from fastapi import FastAPI, Header, Request
 from fastapi.responses import JSONResponse, Response
 from jsonschema import Draft202012Validator, ValidationError
-from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from starlette.concurrency import run_in_threadpool
 
+from database import connect_db
 from settings import settings
 
 
@@ -27,27 +27,13 @@ DEMO_SCHEMA = {
     "required": ["reference"],
     "additionalProperties": False,
 }
+STUB_INVOKE_URL = f"{settings.stub_url.rstrip('/')}/invoke"
 
 
 @dataclass(frozen=True)
 class CallClaim:
     operation_id: str
     dispatch_url: str | None = None
-
-
-def connect_db():
-    connection = psycopg.connect(
-        host=settings.postgres_host,
-        port=settings.postgres_port,
-        dbname=settings.postgres_db,
-        user=settings.postgres_user,
-        password=settings.postgres_password,
-        connect_timeout=settings.db_connect_timeout_seconds,
-        options="-c statement_timeout=2000",
-        row_factory=dict_row,
-    )
-    connection.isolation_level = psycopg.IsolationLevel.READ_COMMITTED
-    return connection
 
 
 @asynccontextmanager
@@ -65,7 +51,7 @@ async def lifespan(app: FastAPI):
             INSERT INTO tools (name, url, input_schema) VALUES (%s, %s, %s)
             ON CONFLICT (name) DO NOTHING
             """,
-            ("demo", f"{settings.stub_url.rstrip('/')}/invoke", Jsonb(DEMO_SCHEMA)),
+            ("demo", STUB_INVOKE_URL, Jsonb(DEMO_SCHEMA)),
         )
         connection.execute("""
             CREATE TABLE IF NOT EXISTS tool_permissions (
@@ -102,7 +88,9 @@ async def lifespan(app: FastAPI):
                 CHECK ((response_status IS NULL) = (response_body IS NULL))
             )
         """)
-    yield
+    async with httpx.AsyncClient(timeout=settings.tool_timeout_seconds) as client:
+        app.state.tool_client = client
+        yield
 
 
 app = FastAPI(title="Tool Gateway", lifespan=lifespan)
@@ -172,7 +160,8 @@ async def run_tool(
         return claim
     if claim.dispatch_url is None:
         return await wait_for_result(claim.operation_id)
-    return await run_in_threadpool(dispatch_and_store, claim, tool_name, tool_input)
+    response = await dispatch(request.app.state.tool_client, claim, tool_name, tool_input)
+    return await run_in_threadpool(store_result, claim.operation_id, response)
 
 
 def claim_call(agent_id: str, key: str, tool_name: str, tool_input: Any, canonical_input: str):
@@ -264,13 +253,12 @@ async def wait_for_result(operation_id):
     return error_response(503, "service_unavailable", "The original result is not ready. Retry with the same key.")
 
 
-def dispatch_and_store(claim, tool_name, tool_input):
-    response = dispatch(claim.operation_id, tool_name, claim.dispatch_url, tool_input)
+def store_result(operation_id, response):
     try:
         with connect_db() as connection:
             connection.execute(
                 "UPDATE tool_calls SET response_status = %s, response_body = %s WHERE operation_id = %s",
-                (response.status_code, response.body, claim.operation_id),
+                (response.status_code, response.body, operation_id),
             )
     except psycopg.Error:
         return error_response(503, "service_unavailable", "The gateway could not store the tool result.")
@@ -323,33 +311,79 @@ def check_admission(connection, agent_id, tool_name):
     return None
 
 
-def dispatch(operation_id, tool_name, url, tool_input):
-    outbound = ToolRequest(
-        url,
-        data=json.dumps({"tool": tool_name, "input": tool_input}, sort_keys=True).encode(),
-        headers={"Content-Type": "application/json", "X-Operation-ID": operation_id},
-        method="POST",
-    )
-    try:
-        with urlopen(outbound, timeout=settings.tool_timeout_seconds) as response:
-            result = json.load(response)
-    except HTTPError as exc:
-        exc.close()
-        if 400 <= exc.code < 500:
-            return error_response(
-                422, "tool_rejected", "The tool rejected the call.", operation_id=operation_id
-            )
-        return error_response(
-            502, "tool_unavailable", "The tool returned an error.", operation_id=operation_id
-        )
-    except (OSError, ValueError) as exc:
-        reason = exc.reason if isinstance(exc, URLError) else exc
-        if isinstance(reason, TimeoutError):
-            return error_response(
-                504, "tool_timeout", "The tool request timed out.", operation_id=operation_id
-            )
-        return error_response(
-            502, "tool_unavailable", "The tool did not return a usable result.", operation_id=operation_id
-        )
+async def dispatch(client, claim, tool_name, tool_input):
+    operation_id = claim.operation_id
+    url = claim.dispatch_url
+    replay_safe = url == STUB_INVOKE_URL
+    headers = {"X-Operation-ID": operation_id, "Content-Type": "application/json"}
+    body = json.dumps({"tool": tool_name, "input": tool_input}, sort_keys=True).encode()
+    delay = settings.tool_retry_base_seconds
+    ambiguous = False
 
+    for attempt in range(settings.tool_max_attempts):
+        timed_out = False
+        try:
+            async with timeout(settings.tool_timeout_seconds):
+                response = await client.post(url, content=body, headers=headers)
+            if response.is_success:
+                return tool_success(operation_id, response.json())
+            if response.is_client_error:
+                if ambiguous:
+                    break
+                return error_response(
+                    422, "tool_rejected", "The tool rejected the call.", operation_id=operation_id
+                )
+            if not (replay_safe and response.headers.get("X-Operation-Not-Applied") == "true"):
+                ambiguous = True
+        except (httpx.ConnectTimeout, httpx.PoolTimeout):
+            timed_out = True
+        except httpx.ConnectError:
+            pass
+        except (TimeoutError, httpx.TimeoutException):
+            timed_out = True
+            ambiguous = True
+        except (httpx.RequestError, httpx.InvalidURL, ValueError):
+            ambiguous = True
+
+        if attempt + 1 == settings.tool_max_attempts or (ambiguous and not replay_safe):
+            break
+        await sleep(delay)
+        delay = min(delay * 2, 5)
+
+    if replay_safe:
+        committed = await read_stub_result(client, url, operation_id)
+        if committed is not None:
+            return committed
+    if ambiguous:
+        return error_response(
+            502, "outcome_unknown", "The tool may have committed. This operation will not be replayed automatically.",
+            operation_id=operation_id,
+        )
+    if timed_out:
+        return error_response(504, "tool_timeout", "The tool request timed out.", operation_id=operation_id)
+    return error_response(
+        502, "retries_exhausted", "The tool retry budget is exhausted.", operation_id=operation_id
+    )
+
+
+def tool_success(operation_id, result):
     return JSONResponse({"operation_id": operation_id, "status": "succeeded", "result": result})
+
+
+async def read_stub_result(client, url, operation_id):
+    try:
+        async with timeout(settings.tool_timeout_seconds):
+            response = await client.get(urljoin(url, f"/operations/{operation_id}"))
+        if response.is_success:
+            result = response.json()
+            if (
+                isinstance(result, dict)
+                and result.get("operation_id") == operation_id
+                and result.get("status") == "committed"
+                and result.get("execution_status") == 200
+                and "execution_body" in result
+            ):
+                return tool_success(operation_id, result["execution_body"])
+    except (TimeoutError, httpx.RequestError, ValueError):
+        pass
+    return None

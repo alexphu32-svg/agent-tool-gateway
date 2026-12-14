@@ -15,7 +15,7 @@ Features 1–6 first. Choices beyond the agreed idempotency and recovery contrac
 - Unique on agent and key. Duplicates wait for or return the original result. A changed tool or input returns `409 Conflict` before dispatch.
 - Persist one operation ID per accepted call and reuse it across retries and restarts. Each stub commits the simulated action and result together. Replays return the stored result.
 - States: `pending → running → succeeded | failed`. Persist dispatch intent before sending. Resume if dispatch was impossible. Use stub replay or read-only result lookup at the attempt limit. An ambiguous interruption without the atomic tool guarantee ends in `failed` with `outcome_unknown` and no automatic replay.
-- Set per-attempt timeouts, exponential backoff, and a configurable attempt limit. Skip retries on tool 4xx. Confirm how the retry rule applies to ambiguous live failures without the guarantee.
+- Set per-attempt timeouts, exponential backoff, and a configurable attempt limit. Stop execution attempts on tool `4xx`. The gateway retries ambiguous live failures only at the configured replay-safe stub and looks up committed results when execution attempts end. For other tools, an ambiguous live failure is stored as `outcome_unknown`.
 
 ## 4. Audit chain
 

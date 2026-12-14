@@ -60,7 +60,7 @@ From this directory with Docker Desktop running, start FastAPI, Postgres, and th
 docker compose up --build --wait
 ```
 
-The gateway is available at `http://localhost:8000/health`. It returns `200` when Postgres answers and `503` when the database check fails. Compose accepts environment overrides from the shell or a local `.env` file. `GATEWAY_PORT` defaults to `8000`, and `RATE_LIMIT_PER_MINUTE` defaults to `10`. See `compose.yaml` for database and timeout settings. `TOOL_MAX_ATTEMPTS` is reserved for retries.
+The gateway is available at `http://localhost:8000/health`. It returns `200` when Postgres answers and `503` when the database check fails. Compose accepts environment overrides from the shell or a local `.env` file. `GATEWAY_PORT` defaults to `8000`, and `RATE_LIMIT_PER_MINUTE` defaults to `10`. Tool retries use `TOOL_TIMEOUT_SECONDS` (default `2`), `TOOL_MAX_ATTEMPTS` including the first attempt (default `3`), and `TOOL_RETRY_BASE_SECONDS` (default `0.2`). The backoff doubles up to five seconds.
 
 ## How to test
 
@@ -70,7 +70,7 @@ With the stack running, execute the smoke test:
 docker compose exec -T gateway python -m unittest discover -s tests
 ```
 
-The smoke test checks gateway health and the stub over HTTP. The tool-call tests use the default quota and cover the seeded tool, schema and permission denials, concurrent admission, quota persistence across a gateway restart, and idempotent replays and conflicts.
+The smoke test checks gateway health and the stub over HTTP. The tool-call tests use the default quota and retry settings. They cover seeded tool listing, schema and permission denials, concurrent admission, quota persistence across a gateway restart, idempotent replays and conflicts, and scripted retry and timeout outcomes.
 
 ## What you hand in at the end
 
