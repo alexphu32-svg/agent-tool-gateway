@@ -34,6 +34,8 @@ STUB_INVOKE_URL = f"{settings.stub_url.rstrip('/')}/invoke"
 class CallClaim:
     operation_id: str
     dispatch_url: str | None = None
+    connection: psycopg.Connection | None = None
+    attempts: int | None = 0
 
 
 @asynccontextmanager
@@ -88,8 +90,14 @@ async def lifespan(app: FastAPI):
                 CHECK ((response_status IS NULL) = (response_body IS NULL))
             )
         """)
+        connection.execute("""
+            ALTER TABLE tool_calls
+                ADD COLUMN IF NOT EXISTS dispatch_url text,
+                ADD COLUMN IF NOT EXISTS attempt_count integer
+        """)
     async with httpx.AsyncClient(timeout=settings.tool_timeout_seconds) as client:
         app.state.tool_client = client
+        await recover_interrupted_calls(client)
         yield
 
 
@@ -219,13 +227,22 @@ async def run_tool(
         return claim
     if claim.dispatch_url is None:
         return await wait_for_result(claim.operation_id)
-    response = await dispatch(request.app.state.tool_client, claim, tool_name, tool_input)
-    return await run_in_threadpool(store_result, claim.operation_id, response)
+    try:
+        response = await dispatch(request.app.state.tool_client, claim, tool_name, tool_input)
+        await run_in_threadpool(store_result, claim, response)
+        return response
+    except psycopg.Error:
+        return error_response(503, "service_unavailable", "The gateway could not persist the tool call.")
+    finally:
+        claim.connection.close()
 
 
 def claim_call(agent_id: str, key: str, tool_name: str, tool_input: Any, canonical_input: str):
+    connection = None
+    owned = False
     try:
-        with connect_db() as connection:
+        connection = connect_db()
+        with connection.transaction():
             tool = connection.execute(
                 "SELECT url, input_schema FROM tools WHERE name = %s", (tool_name,)
             ).fetchone()
@@ -250,12 +267,12 @@ def claim_call(agent_id: str, key: str, tool_name: str, tool_input: Any, canonic
             created = connection.execute(
                 """
                 INSERT INTO tool_calls
-                    (agent_id, idempotency_key, tool_name, canonical_input, operation_id)
-                VALUES (%s, %s, %s, %s, %s)
+                    (agent_id, idempotency_key, tool_name, canonical_input, operation_id, dispatch_url, attempt_count)
+                VALUES (%s, %s, %s, %s, %s, %s, 0)
                 ON CONFLICT (agent_id, idempotency_key) DO NOTHING
                 RETURNING operation_id
                 """,
-                (agent_id, key, tool_name, canonical_input, operation_id),
+                (agent_id, key, tool_name, canonical_input, operation_id, tool["url"]),
             ).fetchone()
             if created is None:
                 saved = connection.execute(
@@ -275,11 +292,17 @@ def claim_call(agent_id: str, key: str, tool_name: str, tool_input: Any, canonic
 
             denial = check_admission(connection, agent_id, tool_name)
             if denial is not None:
-                connection.rollback()
+                connection.execute("DELETE FROM tool_calls WHERE operation_id = %s", (operation_id,))
                 return denial
-            return CallClaim(operation_id, tool["url"])
+            # Hold ownership across the admission commit and all outbound attempts.
+            connection.execute("SELECT pg_advisory_lock(hashtextextended(%s, 0))", (operation_id,))
+        owned = True
+        return CallClaim(operation_id, tool["url"], connection)
     except psycopg.Error:
         return error_response(503, "service_unavailable", "The gateway could not check admission.")
+    finally:
+        if connection is not None and not owned:
+            connection.close()
 
 
 def stored_response(call):
@@ -312,16 +335,82 @@ async def wait_for_result(operation_id):
     return error_response(503, "service_unavailable", "The original result is not ready. Retry with the same key.")
 
 
-def store_result(operation_id, response):
-    try:
-        with connect_db() as connection:
-            connection.execute(
-                "UPDATE tool_calls SET response_status = %s, response_body = %s WHERE operation_id = %s",
-                (response.status_code, response.body, operation_id),
+def store_result(claim, response):
+    with claim.connection.transaction():
+        claim.connection.execute(
+            "UPDATE tool_calls SET response_status = %s, response_body = %s WHERE operation_id = %s",
+            (response.status_code, response.body, claim.operation_id),
+        )
+
+
+def record_attempt(claim):
+    with claim.connection.transaction():
+        claim.connection.execute(
+            "UPDATE tool_calls SET attempt_count = attempt_count + 1 WHERE operation_id = %s",
+            (claim.operation_id,),
+        )
+
+
+def unfinished_operations():
+    with connect_db() as connection:
+        return [
+            row["operation_id"] for row in connection.execute(
+                "SELECT operation_id FROM tool_calls WHERE response_status IS NULL ORDER BY operation_id"
             )
-    except psycopg.Error:
-        return error_response(503, "service_unavailable", "The gateway could not store the tool result.")
-    return response
+        ]
+
+
+def claim_recovery(operation_id):
+    connection = connect_db()
+    call = None
+    try:
+        with connection.transaction():
+            locked = connection.execute(
+                "SELECT pg_try_advisory_lock(hashtextextended(%s, 0)) AS locked", (operation_id,)
+            ).fetchone()["locked"]
+            if not locked:
+                return None
+            row = connection.execute(
+                """
+                SELECT saved.tool_name, saved.canonical_input, saved.attempt_count,
+                       COALESCE(saved.dispatch_url, tools.url) AS dispatch_url
+                FROM tool_calls AS saved LEFT JOIN tools ON tools.name = saved.tool_name
+                WHERE saved.operation_id = %s AND saved.response_status IS NULL
+                """,
+                (operation_id,),
+            ).fetchone()
+        if row is not None:
+            call = CallClaim(operation_id, row["dispatch_url"], connection, row["attempt_count"])
+            return call, row["tool_name"], row["canonical_input"]
+    finally:
+        if call is None:
+            connection.close()
+
+
+async def recover_interrupted_calls(client):
+    for operation_id in await run_in_threadpool(unfinished_operations):
+        recovery = await run_in_threadpool(claim_recovery, operation_id)
+        if recovery is None:
+            continue
+        claim, tool_name, canonical_input = recovery
+        try:
+            response = await recover_call(client, claim, tool_name, canonical_input)
+            await run_in_threadpool(store_result, claim, response)
+        finally:
+            claim.connection.close()
+
+
+async def recover_call(client, claim, tool_name, canonical_input):
+    can_dispatch = claim.attempts == 0 and claim.dispatch_url is not None
+    if claim.dispatch_url == STUB_INVOKE_URL:
+        committed, missing = await read_stub_result(client, claim.dispatch_url, claim.operation_id)
+        if committed is not None:
+            return committed
+        if missing and claim.attempts is not None and claim.attempts < settings.tool_max_attempts:
+            can_dispatch = True
+    if can_dispatch:
+        return await dispatch(client, claim, tool_name, json.loads(canonical_input))
+    return unknown_outcome(claim.operation_id)
 
 
 def validate_input(schema, tool_input):
@@ -377,9 +466,10 @@ async def dispatch(client, claim, tool_name, tool_input):
     headers = {"X-Operation-ID": operation_id, "Content-Type": "application/json"}
     body = json.dumps({"tool": tool_name, "input": tool_input}, sort_keys=True).encode()
     delay = settings.tool_retry_base_seconds
-    ambiguous = False
+    ambiguous = claim.attempts > 0
 
-    for attempt in range(settings.tool_max_attempts):
+    for attempt in range(claim.attempts, settings.tool_max_attempts):
+        await run_in_threadpool(record_attempt, claim)
         timed_out = False
         try:
             async with timeout(settings.tool_timeout_seconds):
@@ -410,14 +500,11 @@ async def dispatch(client, claim, tool_name, tool_input):
         delay = min(delay * 2, 5)
 
     if replay_safe:
-        committed = await read_stub_result(client, url, operation_id)
+        committed, _ = await read_stub_result(client, url, operation_id)
         if committed is not None:
             return committed
     if ambiguous:
-        return error_response(
-            502, "outcome_unknown", "The tool may have committed. This operation will not be replayed automatically.",
-            operation_id=operation_id,
-        )
+        return unknown_outcome(operation_id)
     if timed_out:
         return error_response(504, "tool_timeout", "The tool request timed out.", operation_id=operation_id)
     return error_response(
@@ -427,6 +514,13 @@ async def dispatch(client, claim, tool_name, tool_input):
 
 def tool_success(operation_id, result):
     return JSONResponse({"operation_id": operation_id, "status": "succeeded", "result": result})
+
+
+def unknown_outcome(operation_id):
+    return error_response(
+        502, "outcome_unknown", "The tool may have committed. This operation will not be replayed automatically.",
+        operation_id=operation_id,
+    )
 
 
 async def read_stub_result(client, url, operation_id):
@@ -442,7 +536,11 @@ async def read_stub_result(client, url, operation_id):
                 and result.get("execution_status") == 200
                 and "execution_body" in result
             ):
-                return tool_success(operation_id, result["execution_body"])
+                return tool_success(operation_id, result["execution_body"]), False
+        if response.status_code == 404:
+            result = response.json()
+            if isinstance(result, dict) and isinstance(result.get("error"), dict):
+                return None, result["error"].get("code") == "result_not_found"
     except (TimeoutError, httpx.RequestError, ValueError):
         pass
-    return None
+    return None, False

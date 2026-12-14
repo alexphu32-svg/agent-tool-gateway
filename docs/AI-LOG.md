@@ -218,6 +218,30 @@ All 17 tests passed after rebuilding. The registration test received `201` from 
 
 ---
 
+## Entry 18
+
+**What I asked for**
+
+Recover interrupted calls at gateway startup. Look up the original operation ID before resending and test a gateway crash after the stub commits.
+
+**What we checked**
+
+The Compose test held the stub response after its Postgres commit and confirmed the gateway still had no terminal response. It killed the gateway process with SIGKILL, leaving the stub and Postgres running. The restarted gateway recovered the original result with exactly one total execution request, one recovery lookup, and one committed action. A second test verified that a lookup miss comes before a resend and that startup preserves the remaining execution budget. The full Compose suite passed all 19 tests.
+
+---
+
+## Entry 19
+
+**What I asked for**
+
+Verify that startup recovery records `failed` with `outcome_unknown` for an interrupted call to a tool without replay guarantees. Add the missing test, run the full Compose suite, and commit the crash-recovery changes.
+
+**What we checked**
+
+The new integration test used an HTTP tool that applies every request. It killed the gateway after the first request was applied while the tool held its response. Startup persisted `502` with `status: failed` and `error.code: outcome_unknown` under the original operation ID. A repeat with the same key returned the stored failure. The tool recorded one execution request in total and zero result lookups. All 20 Compose tests passed.
+
+---
+
 ## Decisions I made myself
 
 - I chose one stable operation ID per accepted call and reuse it across retries and restarts. Each stub commits the simulated action and its result in one transaction. A repeat request with the same operation ID returns the stored result without repeating the action. If a tool lacks that guarantee and an interruption leaves the outcome ambiguous, the call ends in `failed` with `outcome_unknown`. The gateway never automatically replays that call.

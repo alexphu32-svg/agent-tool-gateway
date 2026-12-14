@@ -6,6 +6,9 @@ import unittest
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from os import environ
+from signal import SIGKILL
 from threading import Barrier, Event
 from time import monotonic, sleep
 from urllib.error import HTTPError, URLError
@@ -19,10 +22,14 @@ from settings import settings
 GATEWAY_URL = "http://127.0.0.1:8000"
 
 
-def request_count():
+def stub_counts():
     url = f"{settings.stub_url.rstrip('/')}/_test/request-count"
     with urlopen(url, timeout=5) as response:
-        return json.load(response)["requests"]
+        return json.load(response)
+
+
+def request_count():
+    return stub_counts()["requests"]
 
 
 def demo_call(tool_input, agent_id="agent-demo", gateway_url=GATEWAY_URL, *, key=None, tool="demo"):
@@ -86,9 +93,10 @@ def remove_test_tool(tool):
 
 
 @contextmanager
-def running_gateway(port):
+def running_gateway(port, **settings_overrides):
     process = subprocess.Popen(
         [sys.executable, "-m", "uvicorn", "gateway:app", "--port", str(port), "--log-level", "warning"],
+        env={**environ, **settings_overrides},
     )
     base_url = f"http://127.0.0.1:{port}"
     try:
@@ -105,7 +113,7 @@ def running_gateway(port):
             sleep(0.05)
         else:
             raise RuntimeError("The test gateway did not become ready.")
-        yield base_url
+        yield base_url, process
     finally:
         process.terminate()
         try:
@@ -126,12 +134,14 @@ class ToolCallTest(unittest.TestCase):
         self.addCleanup(remove_test_agent, agent_id)
         return agent_id
 
-    def scripted_call(self, steps):
+    def scripted_call(self, steps, gateway_url=GATEWAY_URL, *, key=None, agent_id=None):
         reference = f"script-{uuid4().hex}"
         with urlopen(stub_script_request(reference, "PUT", steps), timeout=5):
             pass
         self.addCleanup(successful_response, stub_script_request(reference, "DELETE"))
-        return reference, demo_call({"reference": reference}, self.grant_test_permission())
+        return reference, demo_call(
+            {"reference": reference}, agent_id or self.grant_test_permission(), gateway_url, key=key
+        )
 
     def scripted_result(self, request):
         budget = settings.tool_max_attempts * (settings.tool_timeout_seconds + 5) + 10
@@ -214,6 +224,156 @@ class ToolCallTest(unittest.TestCase):
         self.assertEqual(body["error"]["code"], "tool_rejected")
         self.assert_script_attempts(reference, body["operation_id"], 1)
         self.assert_stub_effects(body["operation_id"], 0)
+
+    def test_gateway_restart_recovers_committed_result_without_resending(self):
+        agent_id = self.grant_test_permission()
+        key = uuid4().hex
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with running_gateway(port, TOOL_TIMEOUT_SECONDS="60") as (gateway_url, process):
+                before = stub_counts()
+                reference, request = self.scripted_call(
+                    ["commit_timeout"], gateway_url, key=key, agent_id=agent_id
+                )
+                initial = pool.submit(self.scripted_result, request)
+                deadline = monotonic() + 10
+                while monotonic() < deadline:
+                    with connect_db() as connection:
+                        committed = connection.execute(
+                            """
+                            SELECT saved.operation_id, saved.attempt_count, saved.response_status,
+                                   effect.execution_body
+                            FROM tool_calls AS saved JOIN stub_operations AS effect USING (operation_id)
+                            WHERE saved.agent_id = %s AND saved.idempotency_key = %s
+                            """,
+                            (agent_id, key),
+                        ).fetchone()
+                    if committed is not None:
+                        break
+                    sleep(0.02)
+                else:
+                    self.fail("The stub did not commit the held operation.")
+
+                operation_id = committed["operation_id"]
+                self.assertEqual(committed["attempt_count"], 1)
+                self.assertIsNone(committed["response_status"])
+                self.assertFalse(initial.done())
+                process.kill()
+                self.assertEqual(process.wait(timeout=5), -SIGKILL)
+                with self.assertRaises(ConnectionError):
+                    initial.result(timeout=5)
+
+        self.assertEqual(stub_counts(), {"requests": before["requests"] + 1, "lookups": before["lookups"]})
+        with running_gateway(port):
+            after_recovery = {"requests": before["requests"] + 1, "lookups": before["lookups"] + 1}
+            self.assertEqual(stub_counts(), after_recovery)
+            status, body = successful_response(request)
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body), {
+                "operation_id": operation_id,
+                "status": "succeeded",
+                "result": committed["execution_body"],
+            })
+            self.assertEqual(stub_counts(), after_recovery)
+        self.assert_script_attempts(reference, operation_id, 1)
+        self.assert_stub_effects(operation_id, 1)
+
+    def test_gateway_restart_does_not_resend_to_a_tool_without_replay_guarantees(self):
+        executions = []
+        lookups = []
+        applied, release = Event(), Event()
+
+        class NonReplayableTool(BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                executions.append(self.headers["X-Operation-ID"])
+                applied.set()
+                release.wait()
+
+            def do_GET(self):
+                lookups.append(self.path)
+                self.send_error(404)
+
+        tool = f"test-tool-{uuid4().hex}"
+        key = uuid4().hex
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), NonReplayableTool) as server, ThreadPoolExecutor(2) as pool:
+            serving = pool.submit(server.serve_forever)
+            try:
+                self.addCleanup(remove_test_tool, tool)
+                status, _ = successful_response(registration_request({
+                    "name": tool,
+                    "url": f"http://127.0.0.1:{server.server_port}/invoke",
+                    "input_schema": DEMO_SCHEMA,
+                }))
+                self.assertEqual(status, 201)
+                agent_id = self.grant_test_permission(tool)
+                with running_gateway(port, TOOL_TIMEOUT_SECONDS="60") as (gateway_url, process):
+                    request = demo_call({"reference": key}, agent_id, gateway_url, key=key, tool=tool)
+                    initial = pool.submit(self.scripted_result, request)
+                    self.assertTrue(applied.wait(timeout=10), "The tool did not apply the held request.")
+                    [operation_id] = executions
+                    self.assertFalse(initial.done())
+                    process.kill()
+                    self.assertEqual(process.wait(timeout=5), -SIGKILL)
+                    with self.assertRaises(ConnectionError):
+                        initial.result(timeout=5)
+
+                with running_gateway(port):
+                    with connect_db() as connection:
+                        saved = connection.execute(
+                            "SELECT response_status, response_body FROM tool_calls WHERE operation_id = %s",
+                            (operation_id,),
+                        ).fetchone()
+                    self.assertEqual(saved["response_status"], 502)
+                    body = json.loads(saved["response_body"])
+                    self.assertEqual(body["operation_id"], operation_id)
+                    self.assertEqual(body["status"], "failed")
+                    self.assertEqual(body["error"]["code"], "outcome_unknown")
+                    self.assertEqual(self.scripted_result(request), (502, body))
+                self.assertEqual(executions, [operation_id])
+                self.assertEqual(lookups, [])
+            finally:
+                release.set()
+                server.shutdown()
+                serving.result(timeout=5)
+
+    def test_startup_lookup_miss_allows_only_the_remaining_attempt(self):
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        agent_id = self.grant_test_permission()
+        key, operation_id = uuid4().hex, f"op_{uuid4().hex}"
+        reference, request = self.scripted_call(
+            ["unavailable", "success"], f"http://127.0.0.1:{port}", key=key, agent_id=agent_id
+        )
+        with connect_db() as connection:
+            connection.execute(
+                """
+                INSERT INTO tool_calls
+                    (agent_id, idempotency_key, tool_name, canonical_input, operation_id, dispatch_url, attempt_count)
+                SELECT %s, %s, name, %s, %s, url, 1 FROM tools WHERE name = 'demo'
+                """,
+                (agent_id, key, json.dumps({"reference": reference}, separators=(",", ":")), operation_id),
+            )
+        before = stub_counts()
+        with running_gateway(port, TOOL_MAX_ATTEMPTS="2"):
+            status, body = self.scripted_result(request)
+            self.assertEqual(status, 502)
+            self.assertEqual(body["operation_id"], operation_id)
+            self.assertEqual(body["error"]["code"], "outcome_unknown")
+        self.assertEqual(stub_counts(), {"requests": before["requests"] + 1, "lookups": before["lookups"] + 2})
+        _, attempts = successful_response(stub_script_request(reference))
+        [attempt] = json.loads(attempts)
+        self.assertEqual(attempt["operation_id"], operation_id)
+        self.assertEqual(attempt["lookups"], before["lookups"] + 1)
+        self.assert_stub_effects(operation_id, 0)
 
     def test_seeded_tool_is_listed_and_executes_once(self):
         with urlopen(f"{GATEWAY_URL}/tools", timeout=5) as response:
@@ -341,13 +501,13 @@ class ToolCallTest(unittest.TestCase):
             port = sock.getsockname()[1]
 
         before = request_count()
-        with running_gateway(port) as gateway_url:
+        with running_gateway(port) as (gateway_url, _):
             for index in range(10):
                 request = demo_call({"reference": f"restart-{index}"}, agent_id, gateway_url)
                 self.assertEqual(call_status(request), 200)
         self.assertEqual(request_count(), before + 10)
 
-        with running_gateway(port) as gateway_url:
+        with running_gateway(port) as (gateway_url, _):
             request = demo_call({"reference": "after-restart"}, agent_id, gateway_url)
             with self.assertRaises(HTTPError) as limited:
                 urlopen(request, timeout=5).close()
@@ -410,7 +570,7 @@ class ToolCallTest(unittest.TestCase):
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
-        with running_gateway(port) as gateway_url:
+        with running_gateway(port) as (gateway_url, _):
             replay = demo_call({"reference": reference}, agent_id, gateway_url, key=key)
             self.assertEqual(successful_response(replay), original_result)
         self.assertEqual(request_count(), before + 1)

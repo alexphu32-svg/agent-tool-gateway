@@ -1,6 +1,6 @@
 # API specification
 
-The gateway supports `GET /health`, `POST /tools`, `GET /tools`, and `POST /tools/{name}/calls`. On startup, it seeds `demo` and grants `agent-demo` permission to use it. Calls require both headers and pass schema and policy checks. Postgres stores the agent-scoped key and terminal response. The gateway retries transient failures for the configured replay-safe stub and can recover a committed result at the attempt limit. Audit and recovery after a gateway interruption remain planned.
+The gateway supports `GET /health`, `POST /tools`, `GET /tools`, and `POST /tools/{name}/calls`. On startup, it seeds `demo`, grants `agent-demo` permission to use it, and recovers interrupted calls. Calls require both headers and pass schema and policy checks. Postgres stores the agent-scoped key, dispatch intent, and terminal response. The gateway retries transient failures for the configured replay-safe stub and can recover its committed result at startup or at the attempt limit. Audit remains planned.
 
 ## Gateway API
 
@@ -64,7 +64,7 @@ A successful call returns `200`.
 
 After schema validation, agents without a stored permission get `403 forbidden`. The gateway admits up to ten new operations per rolling 60 seconds for each agent/tool pair by default. Admissions survive a gateway restart. A `429 rate_limited` response includes `Retry-After`, sends no request to the stub, and leaves the key available for a later submission.
 
-For a valid, authorized request, the first accepted call binds the agent's key to the tool, canonical JSON input, and one stable operation ID. JSON object key order and formatting do not change input identity. The same agent reusing the key with a different tool or input gets `409 idempotency_conflict` before dispatch. A matching replay waits for the original terminal result or returns the stored HTTP status and body if it finished. It uses the original admission even at full quota. A wait that times out returns `503 service_unavailable`. Resend the same key and input to check again. A replay cannot dispatch an operation left unfinished by an interruption. Its recovery policy is planned.
+For a valid, authorized request, the first accepted call binds the agent's key to the tool, canonical JSON input, and one stable operation ID. JSON object key order and formatting do not change input identity. The same agent reusing the key with a different tool or input gets `409 idempotency_conflict` before dispatch. A matching replay waits for the original terminal result or returns the stored HTTP status and body if it finished. It uses the original admission even at full quota. A wait that times out returns `503 service_unavailable`. Resend the same key and input to check again. The gateway performs recovery at startup, and matching replays use its stored result.
 
 A pre-admission denial has no operation ID. A terminal failure of an accepted call carries its operation ID and `status: "failed"`.
 
@@ -126,7 +126,7 @@ The example result is returned with `200`. A replay-safe stub serializes executi
 
 ### Look up a committed result
 
-The replay-safe stub exposes a read-only lookup on the same origin. Recovery can use it at the execution attempt limit.
+The replay-safe stub exposes a read-only lookup on the same origin. At startup, the gateway looks up interrupted calls by their original operation ID. A committed result completes the call immediately. An explicit `result_not_found` permits a resend with the same ID if a durable attempt remains. A recorded intent consumes an attempt even when the gateway crashes before sending. If a prior attempt may have run and the lookup or remaining budget cannot resolve it, the gateway stores `502 outcome_unknown`. For other tools, dispatch can resume only if the durable record shows zero attempts.
 
 ```http
 GET /operations/op_7f03 HTTP/1.1
@@ -149,3 +149,4 @@ Stub errors use the same `{"error":{"code":"…","message":"…"}}` envelope wit
 - 2026-12-14 — Added agent-scoped idempotency and stored response replay, including at full quota.
 - 2026-12-14 — Added tool registration with schema validation, duplicate-name handling, and separate call permissions.
 - 2026-12-14 — Added per-attempt deadlines, exponential backoff, and live result recovery from the replay-safe stub.
+- 2026-12-14 — Added startup recovery with durable attempt counts and a result lookup before resending interrupted calls.

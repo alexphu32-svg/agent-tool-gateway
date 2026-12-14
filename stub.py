@@ -32,6 +32,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="Stub Tool", lifespan=lifespan)
 app.state.execution_requests = 0
+app.state.lookup_requests = 0
 app.state.held_references = {}
 app.state.scripts = {}
 
@@ -58,9 +59,11 @@ class Script:
 
 
 @app.middleware("http")
-async def count_execution_requests(request: Request, call_next):
+async def count_tool_requests(request: Request, call_next):
     if request.method == "POST" and request.url.path == "/invoke":
         app.state.execution_requests += 1
+    if request.method == "GET" and request.url.path.startswith("/operations/"):
+        app.state.lookup_requests += 1
     return await call_next(request)
 
 
@@ -75,7 +78,9 @@ async def invoke(invocation: Invocation, operation_id: str = Header(alias="X-Ope
     script = app.state.scripts.get(reference)
     step = "success"
     if script is not None:
-        script.attempts.append({"operation_id": operation_id, "received_at": monotonic()})
+        script.attempts.append({
+            "operation_id": operation_id, "received_at": monotonic(), "lookups": app.state.lookup_requests,
+        })
         if script.steps:
             step = script.steps.popleft()
         if step == "timeout":
@@ -165,7 +170,7 @@ async def remove_script(reference: str):
 
 @app.get("/_test/request-count")
 async def request_count():
-    return {"requests": app.state.execution_requests}
+    return {"requests": app.state.execution_requests, "lookups": app.state.lookup_requests}
 
 
 @app.put("/_test/held-references/{reference}", status_code=204)

@@ -14,7 +14,7 @@ Features 1–6 first. Choices beyond the agreed idempotency and recovery contrac
 
 - Unique on agent and key. Duplicates wait for or return the original result. A changed tool or input returns `409 Conflict` before dispatch.
 - Persist one operation ID per accepted call and reuse it across retries and restarts. Each stub commits the simulated action and result together. Replays return the stored result.
-- States: `pending → running → succeeded | failed`. Persist dispatch intent before sending. Resume if dispatch was impossible. Use stub replay or read-only result lookup at the attempt limit. An ambiguous interruption without the atomic tool guarantee ends in `failed` with `outcome_unknown` and no automatic replay.
+- Persist the dispatch URL and attempt count. Commit each attempt's intent before sending. A Postgres session lock gives one gateway ownership of the operation until it stores the result or loses its connection. At startup, the gateway looks up an interrupted stub operation before any resend and uses the remaining attempt budget. For tools without the atomic guarantee, a known unstarted call can resume, while an ambiguous call ends in `failed` with `outcome_unknown`.
 - Set per-attempt timeouts, exponential backoff, and a configurable attempt limit. Stop execution attempts on tool `4xx`. The gateway retries ambiguous live failures only at the configured replay-safe stub and looks up committed results when execution attempts end. For other tools, an ambiguous live failure is stored as `outcome_unknown`.
 
 ## 4. Audit chain
@@ -54,5 +54,5 @@ Verification scenarios for Features 1–6.
 2. **Policy (10)** — Check 403 and a 50-call burst with 10 admitted and 40 responses with 429. Throttling persists after restart within the window.
 3. **Idempotency (10)** — Replay in flight and after completion. Check matching results, one delivery, and one effect. Changed tool or input returns 409 with no dispatch.
 4. **Retries (6)** — Script 5xx, timeout, then success. Check increasing delays, stable ID, retry exhaustion, and immediate stop on 4xx.
-5. **Crash safety (10)** — Kill before dispatch, after tool commit, and after gateway commit. Verify terminal result and audit. Count durable effects separately from deliveries. For ambiguous unsupported calls, verify `outcome_unknown` and zero replays.
+5. **Crash safety (10)** — The Compose tests kill a gateway process after the tool applies the request and before the gateway stores the result. For the replay-safe stub, startup recovers the original result with one execution, one lookup, and one durable effect. For a tool without replay guarantees, startup stores `failed` with `outcome_unknown` and the tool receives exactly one execution request in total. Another test verifies lookup before resend and preservation of the remaining attempt budget. Crash points before dispatch and after gateway commit, plus audit verification, remain planned.
 6. **Audit (10)** — Verify one complete chain under concurrent writes. Edit and delete an interior row in separate runs. Expect the broken record or gap from `GET /audit/verify`.
