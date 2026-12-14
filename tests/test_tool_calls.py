@@ -12,7 +12,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 from uuid import uuid4
 
-from gateway import connect_db
+from gateway import DEMO_SCHEMA, connect_db
 from settings import settings
 
 
@@ -56,6 +56,15 @@ def stub_script_request(reference, method="GET", steps=None):
     url = f"{settings.stub_url.rstrip('/')}/_test/scripts/{reference}"
     data = None if steps is None else json.dumps(steps).encode()
     return Request(url, data=data, headers={"Content-Type": "application/json"}, method=method)
+
+
+def registration_request(registration):
+    return Request(
+        f"{GATEWAY_URL}/tools",
+        data=json.dumps(registration).encode(),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
 
 
 def set_stub_hold(reference, method):
@@ -107,12 +116,12 @@ def running_gateway(port):
 
 
 class ToolCallTest(unittest.TestCase):
-    def grant_test_permission(self):
-        agent_id = f"test-{uuid4().hex}"
+    def grant_test_permission(self, tool="demo", *, agent_id=None):
+        agent_id = agent_id or f"test-{uuid4().hex}"
         with connect_db() as connection:
             connection.execute(
-                "INSERT INTO tool_permissions (agent_id, tool_name) VALUES (%s, 'demo')",
-                (agent_id,),
+                "INSERT INTO tool_permissions (agent_id, tool_name) VALUES (%s, %s)",
+                (agent_id, tool),
             )
         self.addCleanup(remove_test_agent, agent_id)
         return agent_id
@@ -229,6 +238,64 @@ class ToolCallTest(unittest.TestCase):
         self.assertEqual(body["status"], "succeeded")
         self.assertEqual(body["result"], {"reference": "example-123", "status": "applied"})
         self.assertEqual(request_count(), before + 1)
+
+    def test_registered_tool_is_listed_and_callable_with_permission(self):
+        tool = f"test-tool-{uuid4().hex}"
+        registration = {
+            "name": tool,
+            "url": f"{settings.stub_url.rstrip('/')}/invoke",
+            "input_schema": DEMO_SCHEMA,
+        }
+        self.addCleanup(remove_test_tool, tool)
+        status, body = successful_response(registration_request(registration))
+        self.assertEqual(status, 201)
+        self.assertEqual(json.loads(body), registration)
+
+        status, body = successful_response(f"{GATEWAY_URL}/tools")
+        self.assertEqual(status, 200)
+        self.assertIn(registration, json.loads(body)["tools"])
+
+        agent_id = f"test-{uuid4().hex}"
+        before = request_count()
+        tool_input = {"reference": "registered-tool"}
+        self.assertEqual(call_status(demo_call(tool_input, agent_id, tool=tool)), 403)
+        self.assertEqual(request_count(), before)
+
+        self.grant_test_permission(tool, agent_id=agent_id)
+        status, body = successful_response(demo_call(tool_input, agent_id, tool=tool))
+        self.assertEqual(status, 200)
+        result = json.loads(body)
+        self.assertEqual(result["status"], "succeeded")
+        self.assertEqual(result["result"], {"reference": "registered-tool", "status": "applied"})
+        self.assertEqual(request_count(), before + 1)
+
+    def test_registration_rejects_invalid_fields(self):
+        registration = {
+            "name": f"test-tool-{uuid4().hex}",
+            "url": f"{settings.stub_url.rstrip('/')}/invoke",
+            "input_schema": DEMO_SCHEMA,
+        }
+        self.addCleanup(remove_test_tool, registration["name"])
+        for field, value in (("name", ""), ("url", "/invoke"), ("input_schema", {"type": "invalid"})):
+            with self.subTest(field=field):
+                request = registration_request({**registration, field: value})
+                with self.assertRaises(HTTPError) as invalid:
+                    urlopen(request, timeout=5).close()
+                with invalid.exception as response:
+                    self.assertEqual(response.code, 422)
+                    self.assertEqual(json.load(response)["error"]["code"], "invalid_registration")
+
+    def test_duplicate_registration_preserves_existing_tool(self):
+        _, body = successful_response(f"{GATEWAY_URL}/tools")
+        demo = next(tool for tool in json.loads(body)["tools"] if tool["name"] == "demo")
+        request = registration_request({**demo, "input_schema": True})
+        with self.assertRaises(HTTPError) as duplicate:
+            urlopen(request, timeout=5).close()
+        with duplicate.exception as response:
+            self.assertEqual(response.code, 409)
+            self.assertEqual(json.load(response)["error"]["code"], "tool_already_registered")
+        _, body = successful_response(f"{GATEWAY_URL}/tools")
+        self.assertIn(demo, json.loads(body)["tools"])
 
     def test_schema_rejection_sends_zero_stub_requests(self):
         before = request_count()

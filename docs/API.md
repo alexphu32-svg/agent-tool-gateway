@@ -1,6 +1,6 @@
 # API specification
 
-The gateway supports `GET /health`, `GET /tools`, and `POST /tools/{name}/calls`. On startup, it seeds `demo` and grants `agent-demo` permission to use it. Calls require both headers and pass schema and policy checks. Postgres stores the agent-scoped key and terminal response. The gateway retries transient failures for the configured replay-safe stub and can recover a committed result at the attempt limit. Registration, audit, and recovery after a gateway interruption remain planned.
+The gateway supports `GET /health`, `POST /tools`, `GET /tools`, and `POST /tools/{name}/calls`. On startup, it seeds `demo` and grants `agent-demo` permission to use it. Calls require both headers and pass schema and policy checks. Postgres stores the agent-scoped key and terminal response. The gateway retries transient failures for the configured replay-safe stub and can recover a committed result at the attempt limit. Audit and recovery after a gateway interruption remain planned.
 
 ## Gateway API
 
@@ -25,17 +25,17 @@ Postgres responding returns `200 {"status":"ok"}`. A failed database check retur
 
 ### Register and list tools
 
-List tools from the Postgres registry. The planned registration endpoint accepts a name, execution URL, and JSON Schema for input. The `demo` tool and its `agent-demo` permission are available after startup.
+Register and list tools in Postgres. Registration accepts a nonempty name that fits in one URL path segment, an absolute HTTP or HTTPS execution URL, and a Draft 2020-12 JSON Schema for input. Calls to newly registered tools require a separate stored permission. The `demo` tool and its `agent-demo` permission are available after startup.
 
 ```http
 POST /tools HTTP/1.1
 Host: localhost:8000
 Content-Type: application/json
 
-{"name":"demo","url":"http://stub:8000/invoke","input_schema":{"type":"object","properties":{"reference":{"type":"string","minLength":1}},"required":["reference"],"additionalProperties":false}}
+{"name":"apply-reference","url":"http://stub:8000/invoke","input_schema":{"type":"object","properties":{"reference":{"type":"string","minLength":1}},"required":["reference"],"additionalProperties":false}}
 ```
 
-A successful registration returns `201` and the registered object. Invalid registration returns `422 invalid_registration`. A duplicate name returns `409 tool_already_registered`.
+A successful registration returns `201` and the registered object. Invalid registration returns `422 invalid_registration`. A duplicate name returns `409 tool_already_registered`. An unavailable registry returns `503 service_unavailable`.
 
 ```http
 GET /tools HTTP/1.1
@@ -147,4 +147,5 @@ Stub errors use the same `{"error":{"code":"…","message":"…"}}` envelope wit
 - 2026-12-14 — Implemented seeded tool listing, input validation, and one HTTP execution attempt for `demo`.
 - 2026-12-14 — Added seeded permissions and a durable rolling quota per agent and tool.
 - 2026-12-14 — Added agent-scoped idempotency and stored response replay, including at full quota.
+- 2026-12-14 — Added tool registration with schema validation, duplicate-name handling, and separate call permissions.
 - 2026-12-14 — Added per-attempt deadlines, exponential backoff, and live result recovery from the replay-safe stub.

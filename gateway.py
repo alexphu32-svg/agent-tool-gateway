@@ -6,14 +6,14 @@ from datetime import timedelta
 from math import ceil
 from time import monotonic
 from typing import Any
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 from uuid import uuid4
 
 import httpx
 import psycopg
 from fastapi import FastAPI, Header, Request
 from fastapi.responses import JSONResponse, Response
-from jsonschema import Draft202012Validator, ValidationError
+from jsonschema import Draft202012Validator, SchemaError, ValidationError
 from psycopg.types.json import Jsonb
 from starlette.concurrency import run_in_threadpool
 
@@ -135,6 +135,65 @@ def list_tools():
     except psycopg.Error:
         return error_response(503, "service_unavailable", "The tool registry is unavailable.")
     return {"tools": tools}
+
+
+@app.post("/tools", status_code=201)
+async def register_tool(request: Request):
+    try:
+        registration = await request.json()
+    except ValueError:
+        return error_response(422, "invalid_registration", "The body must contain valid JSON.")
+    if not isinstance(registration, dict) or not {"name", "url", "input_schema"} <= registration.keys():
+        return error_response(422, "invalid_registration", "Provide name, url, and input_schema.")
+
+    name = registration["name"]
+    url = registration["url"]
+    schema = registration["input_schema"]
+    if (
+        not isinstance(name, str)
+        or not name.strip()
+        or not name.isprintable()
+        or name in {".", ".."}
+        or "/" in name
+        or "\\" in name
+    ):
+        return error_response(422, "invalid_registration", "The name must be a single URL path segment.")
+    try:
+        if not isinstance(url, str) or any(character.isspace() or ord(character) < 32 for character in url):
+            raise ValueError
+        target = urlsplit(url)
+        if target.scheme not in {"http", "https"} or not target.hostname or target.username is not None:
+            raise ValueError
+        if target.port == 0:
+            raise ValueError
+    except ValueError:
+        return error_response(422, "invalid_registration", "Provide an absolute HTTP or HTTPS execution URL.")
+    try:
+        Draft202012Validator.check_schema(schema)
+    except SchemaError:
+        return error_response(422, "invalid_registration", "input_schema must be a valid Draft 2020-12 JSON Schema.")
+
+    return await run_in_threadpool(insert_tool, name, url, schema)
+
+
+def insert_tool(name, url, schema):
+    try:
+        with connect_db() as connection:
+            tool = connection.execute(
+                """
+                INSERT INTO tools (name, url, input_schema) VALUES (%s, %s, %s)
+                ON CONFLICT (name) DO NOTHING
+                RETURNING name, url, input_schema
+                """,
+                (name, url, Jsonb(schema)),
+            ).fetchone()
+    except (psycopg.DataError, UnicodeError):
+        return error_response(422, "invalid_registration", "The registry cannot store this registration.")
+    except psycopg.Error:
+        return error_response(503, "service_unavailable", "The tool registry is unavailable.")
+    if tool is None:
+        return error_response(409, "tool_already_registered", "A tool with this name is already registered.")
+    return tool
 
 
 @app.post("/tools/{tool_name}/calls")

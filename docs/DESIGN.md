@@ -44,12 +44,13 @@ Features 1–6 first. Choices beyond the agreed idempotency and recovery contrac
 ## Changes during the day
 
 - I asked how to handle a crash that leaves the tool call outcome ambiguous. Balaji delegated the design decision to me.
+- At 11:31 I asked whether Feature 1 requires a registration endpoint for full credit after seeding, listing, and schema checks were in place. Balaji Nagaraj Kumar replied “yes!” I added `POST /tools` and kept call permissions as separate Postgres grants.
 
 ## What I've proven
 
-Planned tests. No points claimed yet.
+Verification scenarios for Features 1–6.
 
-1. **Registry (4)** — Register and list a tool. Invalid input gets a field-specific 4xx with zero stub requests.
+1. **Registry (4)** — The Compose suite verifies registration, listing, and execution by an authorized agent. Invalid registrations return `422`, duplicate names return `409`, and invalid call input gets a field-specific `422` with zero stub requests.
 2. **Policy (10)** — Check 403 and a 50-call burst with 10 admitted and 40 responses with 429. Throttling persists after restart within the window.
 3. **Idempotency (10)** — Replay in flight and after completion. Check matching results, one delivery, and one effect. Changed tool or input returns 409 with no dispatch.
 4. **Retries (6)** — Script 5xx, timeout, then success. Check increasing delays, stable ID, retry exhaustion, and immediate stop on 4xx.

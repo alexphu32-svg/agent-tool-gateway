@@ -170,6 +170,18 @@ The test reads the stub counter before the original call and asserts that it inc
 
 ---
 
+## Entry 14
+
+**What I asked for**
+
+Implement `POST /tools` from the API contract, verify that a newly registered tool is listed and callable by an authorized agent, run the full Compose suite, and record Balaji’s answer in the design note.
+
+**What we checked**
+
+Balaji confirmed at 11:31 that full Feature 1 credit requires a registration endpoint. All 12 tests passed after rebuilding the Compose stack. The integration test received `201`, found the same tool in `GET /tools`, and verified that the agent got `403` before a Postgres permission grant and `200` with exactly one stub execution afterward. Other tests verified `422 invalid_registration` for invalid fields and `409 tool_already_registered` without replacing the existing tool.
+
+---
+
 ## Entry 15
 
 **What I asked for**
@@ -191,6 +203,18 @@ Log this task and commit the tested retry code, tests, and documentation. Keep u
 **What we checked**
 
 Reviewed the retry changes against the current commit. The earlier registration work shared code, tests, and documentation with the retry changes. Prepared a retry-only snapshot and kept the registration edits, brief archives, duplicate brief, and local metadata outside the commit. All 14 tests in that snapshot passed in a separate Compose project with a fresh Postgres volume.
+
+---
+
+## Entry 17
+
+**What I asked for**
+
+Run the full Compose suite with registration enabled. Verify that a new tool can be registered, listed, and called by an authorized agent, then commit the registration follow-up if the suite passes.
+
+**What we checked**
+
+All 17 tests passed after rebuilding. The registration test received `201` from `POST /tools`, found the same object in `GET /tools`, and verified `403` with zero stub executions before the Postgres permission grant. After the grant, the call returned `200` and executed the stub exactly once. The suite also verified invalid registrations, duplicate names, and the existing policy, idempotency, and retry behavior.
 
 ---
 
