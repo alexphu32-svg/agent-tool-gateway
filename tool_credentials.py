@@ -100,10 +100,21 @@ def for_attempt(connection, operation_id, tool_name, *, first_attempt=False):
         if row is None:
             raise CredentialUnavailable
     version, ciphertext = row["version"], row["ciphertext"]
+    return version, decrypt_token(tool_name, version, ciphertext)
+
+
+def decrypt_token(tool_name, version, ciphertext):
     try:
         token = cipher().decrypt(ciphertext[:12], ciphertext[12:], associated_data(tool_name, version)).decode("ascii")
     except (ValueError, InvalidTag):
         raise CredentialUnavailable from None
     if not valid_token(token):
         raise CredentialUnavailable
-    return version, token
+    return token
+
+
+def retained_tokens(connection, tool_name):
+    rows = connection.execute(
+        "SELECT version, ciphertext FROM tool_credential_versions WHERE tool_name = %s", (tool_name,)
+    )
+    return [decrypt_token(tool_name, row["version"], row["ciphertext"]) for row in rows]

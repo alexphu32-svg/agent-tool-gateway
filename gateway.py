@@ -116,10 +116,13 @@ def initialize_gateway():
                 ADD COLUMN IF NOT EXISTS dispatch_url text,
                 ADD COLUMN IF NOT EXISTS attempt_count integer,
                 ADD COLUMN IF NOT EXISTS admitted_at timestamptz,
-                ADD COLUMN IF NOT EXISTS filter_config jsonb
+                ADD COLUMN IF NOT EXISTS filter_config jsonb,
+                ADD COLUMN IF NOT EXISTS audit_input jsonb
         """)
         connection.execute("""
-            ALTER TABLE tools ADD COLUMN IF NOT EXISTS filters jsonb CHECK (jsonb_typeof(filters) = 'object')
+            ALTER TABLE tools
+                ADD COLUMN IF NOT EXISTS filters jsonb CHECK (jsonb_typeof(filters) = 'object'),
+                ADD COLUMN IF NOT EXISTS audit_input_allowlist jsonb CHECK (jsonb_typeof(audit_input_allowlist) = 'object')
         """)
         audit.initialize(connection)
         tool_control.initialize(connection)
@@ -358,20 +361,28 @@ async def register_tool(request: Request):
     if "risk_level" in registration and risk_level not in approvals.RISK_LEVELS:
         return error_response(422, "invalid_registration", "risk_level must be read, write, or destructive.")
 
-    return await run_in_threadpool(insert_tool, name, url, schema, limit, filters, risk_level)
+    allowlist = registration.get("audit_input_allowlist")
+    if "audit_input_allowlist" in registration:
+        try:
+            audit.validate_input_allowlist(allowlist)
+        except ValueError as error:
+            return error_response(422, "invalid_registration", str(error))
+
+    return await run_in_threadpool(insert_tool, name, url, schema, limit, filters, risk_level, allowlist)
 
 
-def insert_tool(name, url, schema, limit, filters, risk_level):
+def insert_tool(name, url, schema, limit, filters, risk_level, allowlist):
     try:
         with connect_db() as connection:
             tool = connection.execute(
                 """
-                INSERT INTO tools (name, url, input_schema, concurrency_limit, filters, risk_level)
-                VALUES (%s, %s, %s, %s, %s, %s)
+                INSERT INTO tools (name, url, input_schema, concurrency_limit, filters, risk_level, audit_input_allowlist)
+                VALUES (%s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT (name) DO NOTHING
                 RETURNING name, url, input_schema, concurrency_limit, filters, risk_level
                 """,
-                (name, url, Jsonb(schema), limit, Jsonb(filters) if filters is not None else None, risk_level),
+                (name, url, Jsonb(schema), limit, Jsonb(filters) if filters is not None else None,
+                 risk_level, Jsonb(allowlist) if allowlist is not None else None),
             ).fetchone()
     except (psycopg.DataError, UnicodeError):
         return error_response(422, "invalid_registration", "The registry cannot store this registration.")
@@ -726,8 +737,10 @@ def claim_call(agent_id: str, key: str, tool_name: str, canonical_input: str, to
         with connection.transaction():
             permission = connection.execute(
                 """
-                SELECT 1 FROM tool_permissions WHERE agent_id = %s AND tool_name = %s
-                FOR UPDATE
+                SELECT tools.audit_input_allowlist
+                FROM tool_permissions AS permission JOIN tools ON tools.name = permission.tool_name
+                WHERE permission.agent_id = %s AND permission.tool_name = %s
+                FOR UPDATE OF permission
                 """,
                 (agent_id, tool_name),
             ).fetchone()
@@ -735,17 +748,18 @@ def claim_call(agent_id: str, key: str, tool_name: str, canonical_input: str, to
                 return CallDenial(error_response(403, "forbidden", "The agent may not call this tool."))
 
             operation_id = f"op_{uuid4().hex}"
+            tool_input = json.loads(canonical_input)
             created = connection.execute(
                 """
                 INSERT INTO tool_calls
                     (agent_id, idempotency_key, tool_name, canonical_input, operation_id,
-                     dispatch_url, attempt_count, admitted_at, filter_config, background, webhook_url)
-                VALUES (%s, %s, %s, %s, %s, %s, 0, clock_timestamp(), %s, %s, %s)
+                     dispatch_url, attempt_count, admitted_at, filter_config, background, webhook_url, audit_input)
+                VALUES (%s, %s, %s, %s, %s, %s, 0, clock_timestamp(), %s, %s, %s, %s)
                 ON CONFLICT (agent_id, idempotency_key) DO NOTHING
                 RETURNING operation_id
                 """,
                 (agent_id, key, tool_name, canonical_input, operation_id, tool["url"], Jsonb(policy),
-                 run_in_background, webhook_url),
+                 run_in_background, webhook_url, Jsonb(audit.sanitized_input(tool_input))),
             ).fetchone()
             if created is None:
                 saved = connection.execute(SAVED_CALL_QUERY, (agent_id, key)).fetchone()
@@ -755,6 +769,14 @@ def claim_call(agent_id: str, key: str, tool_name: str, canonical_input: str, to
             if denial is not None:
                 connection.execute("DELETE FROM tool_calls WHERE operation_id = %s", (operation_id,))
                 return CallDenial(denial)
+            if permission["audit_input_allowlist"]:
+                snapshot = audit.terminal_input_snapshot(
+                    connection, tool_name, tool_input, permission["audit_input_allowlist"],
+                )
+                if "values" in snapshot:
+                    connection.execute(
+                        "UPDATE tool_calls SET audit_input = %s WHERE operation_id = %s", (Jsonb(snapshot), operation_id),
+                    )
             if tool["risk_level"] == "destructive":
                 expires_at = approvals.request_approval(connection, operation_id, agent_id, tool_name)
                 return pending_approval(operation_id, expires_at)
@@ -809,7 +831,7 @@ def store_result(claim, result):
             """
             UPDATE tool_calls SET response_status = %s, response_body = %s
             WHERE operation_id = %s AND response_status IS NULL
-            RETURNING agent_id, tool_name, canonical_input, attempt_count, admitted_at, webhook_url
+            RETURNING agent_id, tool_name, canonical_input, attempt_count, admitted_at, webhook_url, audit_input
             """,
             (response.status_code, response.body, claim.operation_id),
         ).fetchone()
@@ -819,7 +841,8 @@ def store_result(claim, result):
                 "operation_id": claim.operation_id,
                 "agent_id": saved["agent_id"],
                 "tool_name": saved["tool_name"],
-                "input": audit.sanitized_input(json.loads(saved["canonical_input"])),
+                "input": saved["audit_input"] if saved["audit_input"] is not None
+                else audit.sanitized_input(json.loads(saved["canonical_input"])),
                 "status": outcome["status"],
                 "http_status": response.status_code,
                 "reason": outcome.get("error", {}).get("code"),

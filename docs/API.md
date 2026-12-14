@@ -45,6 +45,8 @@ Host: localhost:8000
 
 Returns `200` with a `tools` array of registered objects. An empty registry returns `{"tools":[]}`.
 
+Registration can include an optional `audit_input_allowlist`. It maps exact input paths to explicitly approved JSON scalar values. For example, `{"audit_input_allowlist":{"/action":["preview"],"/options/format":["summary"],"/items/0/enabled":[true]}}` permits those specific values at those paths. Paths start with `/` and use slash-separated keys or zero-based array indices. Segments use letters, digits, dots, underscores, and hyphens. Approvals apply to individual values and require an exact type match. The policy is accepted at registration and omitted from registry responses.
+
 ### Set or rotate a tool credential
 
 `PUT /tools/{tool_name}/credential` accepts a JSON object with a `credential` field containing a bearer token up to 4096 characters. It returns `200` with only the tool name and the new version, for example `{"tool_name":"demo","version":1}`. The first successful request creates version 1. Each subsequent successful request creates the next version. Compose seeds `credential-admin-demo` in the credential administrator role. Call permission or approval membership alone does not confer that role.
@@ -216,7 +218,8 @@ A Postgres row lock on the chain head serializes appends. Each record hashes its
 
 - The gateway commits one `operation_terminal` event with each operation's terminal result, including results recovered at startup. The event includes the operation ID, agent and tool identifiers, input summary, HTTP status, outcome, admission and event timestamps, and the durable attempt count. Read-only lookups consume zero attempts. Completed operations from before audit was enabled have no backfilled terminal events.
 - Each denied call writes a `request_denied` event with its request ID, reason, and original operation ID when applicable. Each matching replay writes a `request_replayed` event with its request ID and the original operation ID, including while it waits for the result. These request events leave the terminal event count unchanged.
-- The input summary records the top-level shape and, for objects or arrays, the field or item count. Requests rejected before parsing have a `null` summary. The audit log omits input field names and values, result bodies, idempotency keys, and free-form error text. A filter block or change adds a `filters` array with its `name`, `action` (`blocked` or `changed`), and machine-readable `reason` to the denial or terminal audit event.
+- Input summaries record the top-level shape and, for objects or arrays, the field or item count. Denials and replays use that shape-only summary. Requests rejected before parsing have a `null` summary. The audit log omits result bodies, idempotency keys, and free-form error text. A filter block or change adds a `filters` array with its `name`, `action` (`blocked` or `changed`), and machine-readable `reason` to the denial or terminal audit event.
+- Terminal events use the redacted input snapshot stored at admission. Without an allowlist or a matching safe value, the snapshot is shape-only. Matching approved scalars appear in `input.values` keyed by their configured paths. Nested containers and unapproved fields are omitted. Sensitive paths and recognizable email, phone, and secret-like literals are rejected when configuring the allowlist. Any match containing a current or retained credential for that tool is omitted at admission. If stored credentials cannot be decrypted, the snapshot stays shape-only. Recovery and policy changes use the saved snapshot, and calls admitted before this feature keep their shape-only summaries.
 
 ### List audit events
 

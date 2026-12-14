@@ -648,6 +648,22 @@ All 60 tests passed in the isolated Compose suite in 195.242 seconds. The audit 
 
 ---
 
+## Entry 45
+
+**What I asked for**
+
+Add a per-tool allowlist for terminal audit inputs. Snapshot the redacted input at admission, keep denial and replay events shape-only, and test safe values, nested redaction, and the absence of emails, phone numbers, and fake secrets. Run the full Compose suite and commit.
+
+**Decision**
+
+I used a registration-only allowlist of exact input paths and approved scalar values, so approving a field cannot enable arbitrary caller text in the audit. The admission transaction stores the shape and any approved safe matches. The terminal event uses that snapshot even if the registry policy changes. The gateway rejects sensitive paths and recognizable private literals and excludes the tool's retained credentials. Older calls without a snapshot keep the shape-only summary.
+
+**What we checked**
+
+The test read the redacted snapshot while the stub was held and verified that the eventual terminal event kept it after the allowlist changed. A later admission used the replacement policy. The stored audit rows included approved nested scalars and no fixture emails, phone numbers, or secrets. A retired synthetic bearer credential was omitted even though it matched an approved literal. Replay and denial rows recorded only the input shape. All 62 Compose tests passed in 200.228 seconds, and the audit chain verified as `ok`. I removed the isolated test project and its Postgres volume.
+
+---
+
 ## Decisions I made myself
 
 - I chose one stable operation ID per accepted call and reuse it across retries and restarts. Each stub commits the simulated action and its result in one transaction. A repeat request with the same operation ID returns the stored result without repeating the action. If a tool lacks that guarantee and an interruption leaves the outcome ambiguous, the call ends in `failed` with `outcome_unknown`. The gateway never automatically replays that call.

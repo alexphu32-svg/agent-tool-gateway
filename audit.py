@@ -3,15 +3,23 @@ from base64 import b64decode, urlsafe_b64encode
 from binascii import Error as Base64Error
 from datetime import UTC, datetime
 from hashlib import sha256
+from math import isfinite
+from re import IGNORECASE, compile as compile_pattern
 from time import monotonic
 
 from psycopg.types.json import Jsonb
 
 from database import connect_db
 from request_logs import record_timing
+from tool_credentials import CredentialUnavailable, retained_tokens
+from tool_filters import EMAIL, PHONE
 
 
 GENESIS_HASH = "0" * 64
+AUDIT_PATH = compile_pattern(r"(?:/[A-Za-z0-9_.-]{1,64})+")
+SENSITIVE_LABEL = compile_pattern(
+    r"authorization|credential|password|passphrase|secret|token|api[_.-]?key|email|phone", IGNORECASE,
+)
 
 
 def initialize(connection):
@@ -225,6 +233,70 @@ def sanitized_input(value):
     if isinstance(value, list):
         return {"type": "array", "item_count": len(value)}
     return {"type": "scalar"}
+
+
+def safe_audit_scalar(value):
+    if value is None or type(value) is bool:
+        return True
+    if type(value) not in (str, int, float) or (type(value) is float and not isfinite(value)):
+        return False
+    text = str(value)
+    return (
+        len(text) <= 64 and text.isprintable()
+        and not any(pattern.search(text) for pattern in (EMAIL, PHONE, SENSITIVE_LABEL))
+    )
+
+
+def validate_input_allowlist(allowlist):
+    if not isinstance(allowlist, dict) or len(allowlist) > 32:
+        raise ValueError("audit_input_allowlist must map up to 32 paths to approved scalar values.")
+    for path, values in allowlist.items():
+        if len(path) > 256 or not AUDIT_PATH.fullmatch(path) or SENSITIVE_LABEL.search(path):
+            raise ValueError("An audit allowlist path must contain only nonsensitive object keys or array indices.")
+        if not isinstance(values, list) or not 1 <= len(values) <= 32 or not all(map(safe_audit_scalar, values)):
+            raise ValueError("An audit allowlist path requires 1 to 32 approved, nonsensitive scalar values.")
+
+
+def audit_path_value(value, path):
+    for key in path[1:].split("/"):
+        if isinstance(value, dict) and key in value:
+            value = value[key]
+        elif isinstance(value, list) and key.isdecimal() and (key == "0" or not key.startswith("0")):
+            index = int(key)
+            if index >= len(value):
+                break
+            value = value[index]
+        else:
+            break
+    else:
+        return value
+    # A missing path cannot match an approved null.
+    return object()
+
+
+def terminal_input_snapshot(connection, tool_name, value, allowlist):
+    summary = sanitized_input(value)
+    if not allowlist:
+        return summary
+    try:
+        validate_input_allowlist(allowlist)
+    except ValueError:
+        return summary
+    selected = {}
+    for path, approved in allowlist.items():
+        candidate = audit_path_value(value, path)
+        if any(type(candidate) is type(item) and candidate == item for item in approved):
+            selected[path] = candidate
+    if selected:
+        try:
+            tokens = retained_tokens(connection, tool_name)
+        except CredentialUnavailable:
+            return summary
+        values = {path: item for path, item in selected.items()
+                  if not any(token in path or token in str(item) for token in tokens)}
+        if values:
+            summary["values"] = values
+    return summary
 
 
 def append_request_event(event):
